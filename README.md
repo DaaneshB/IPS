@@ -248,8 +248,9 @@ runs, `--log-file` to override the log path.
 
 A SOC-style dashboard over `ips_events.log`: live event feed (server-sent
 events), events-over-time and attack-mix charts, top attacking sources,
-blocked IPs, and an **injection panel** for feeding synthetic requests to the
-IPS live (see below). Works with the real sniffer or the simulator.
+blocked IPs. Read-only: every route is a GET, and nothing in it mutates
+rules, mode, firewall state or the event log. Works with the real sniffer or
+the simulator.
 
 ```
 pip install -r REQUIREMENTS.txt
@@ -261,19 +262,28 @@ python tools/traffic_simulator.py --rate 5   # optional: background traffic (or 
 browser automatically (disable with `IPS_DASHBOARD_OPEN_BROWSER=0`). The
 dashboard binds to localhost only.
 
-### Injecting synthetic traffic
+### Generating traffic
 
-The dashboard's **Inject Synthetic Traffic** panel lets you type or pick a
-request payload, choose a port, and submit it to the IPS in real time. Each
-injection is run through the *real* `PatternMatcher` (and threshold logic), so
-a detection on the panel is a genuine detection — the result is echoed back
-and the event lands in the live feed over SSE. Quick-attack presets are
-derived from the loaded signatures, so every attack preset is guaranteed to
-trip a real rule.
+Use the simulator, which runs through the same matcher and threshold logic as
+the sniffer:
 
-Injection is *input* to the detection pipeline, never *control*: it cannot
-change a rule, the mode, or a firewall entry, and it never invokes the real
-firewall (a threshold breach is logged as a simulated block). Turn it off for
-a pure-monitoring view with `IPS_DASHBOARD_ALLOW_INJECT=0`.
+```
+python tools/traffic_simulator.py --rate 5 --attack-ratio 0.3
+```
 
-See `learning.md` for the full design rationale.
+The dashboard used to carry an **Inject Synthetic Traffic** panel backed by
+`POST /api/inject`. It has been removed, and the reason is worth keeping: it
+took a caller-chosen source address and appended `[ALERT]` and `[BLOCK]`
+lines to `ips_events.log` -- the file this project calls its source of
+forensic truth -- unauthenticated and enabled by default. The SIEM then
+stored those lines as events reading `action=Denied`,
+`disposition=Blocked`, `confidence=High`, with a `firewall_rule` naming a
+DROP that was never installed. The only marker was the word "(injected)" in
+a free-text message, and nothing downstream filtered on it, so *"how many of
+my detections were actually enforced?"* -- the question the alert/block
+distinction exists to answer -- could not be answered.
+
+It also broke this project's own rule that the dashboard is read-only. The
+simulator does the same job without writing fiction into the forensic log.
+
+See `learning.md` for the original design rationale.

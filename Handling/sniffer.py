@@ -4,6 +4,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 import Configurations.config as config
@@ -114,7 +115,7 @@ def packet_callback(packet: Any) -> None:
                 _packet_queue.put_nowait((payload, src_ip, dst_port))
             except queue.Full:
                 metrics.record_packet()
-                log_event("Packet queue full — dropping packet", event_type="WARNING")
+                _note_drop()
             except Exception as e:
                 metrics.record_packet()
                 log_event(f"Error decoding payload: {e}", event_type="ERROR", src_ip=src_ip)
@@ -123,6 +124,48 @@ def packet_callback(packet: Any) -> None:
 
     except Exception as e:
         log_event(f"Packet processing error: {e}", event_type="ERROR")
+
+
+#: Dropped-packet accounting.
+#:
+#: The warning used to be emitted per dropped packet. At the rate this sensor
+#: advertises, an overloaded queue produced a log line per packet -- each one
+#: taking a lock, printing, and appending to a file -- so the diagnostic for
+#: the overload made the overload worse.
+#:
+#: Now counted and reported at most once per interval, with the count, which
+#: is the more useful number anyway: "dropped 4,812 packets in the last 5s"
+#: says something "dropping packet" repeated 4,812 times does not.
+_DROP_INTERVAL_SECONDS = 5.0
+_drops_since_report = 0
+_drops_total = 0
+_last_drop_report = 0.0
+_drop_lock = threading.Lock()
+
+
+def _note_drop() -> None:
+    global _drops_since_report, _drops_total, _last_drop_report
+    now = time.monotonic()
+    with _drop_lock:
+        _drops_since_report += 1
+        _drops_total += 1
+        if now - _last_drop_report < _DROP_INTERVAL_SECONDS:
+            return
+        count, total = _drops_since_report, _drops_total
+        _drops_since_report = 0
+        _last_drop_report = now
+    log_event(
+        f"Packet queue full -- dropped {count} packet(s) in the last "
+        f"{_DROP_INTERVAL_SECONDS:.0f}s ({total} total); the sensor is "
+        f"inspecting less traffic than is arriving",
+        event_type="WARNING",
+    )
+
+
+def dropped_packets() -> int:
+    """Total packets shed because the inspection queue was full."""
+    with _drop_lock:
+        return _drops_total
 
 
 def _print_startup_banner() -> None:

@@ -103,13 +103,29 @@ def _firewall_rule_exists(ip_address):
     if _IS_WINDOWS:
         cmd = ["netsh", "advfirewall", "firewall", "show", "rule", f"name={_rule_name(ip_address)}"]
     else:
-        cmd = ["iptables", "-C", "INPUT", "-s", ip_address, "-j", "DROP"]
+        cmd = ["iptables", "-C", "INPUT", "-s", ip_address, "-j", "DROP",
+               "-m", "comment", "--comment", RULE_COMMENT]
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=5)
         return result.returncode == 0
     except Exception:
         return False
 
+
+#: Stamped on every rule this IPS installs, so its own rules can be told
+#: apart from the operator's.
+#:
+#: Without it the POSIX parser keyed on "any line containing -s and DROP",
+#: which matches any administrator's DROP rule. On a realistic `iptables -S
+#: INPUT`, `list_blocked()` reported three addresses -- 10.0.0.0/8,
+#: 192.168.1.50 and 198.51.100.4 -- of which exactly one was the IPS's, and
+#: `unblock.py --all` would then have deleted the operator's rule for
+#: 192.168.1.50. The Windows branch was already scoped by the rule name; the
+#: POSIX branch had no equivalent.
+#:
+#: The test fixture hid it: it only ever contained rules the IPS itself would
+#: have added, so an over-broad match was unobservable.
+RULE_COMMENT = "IPS Block"
 
 def _block_command(ip_address):
     """Return the platform command that installs a block rule for ip_address."""
@@ -119,7 +135,8 @@ def _block_command(ip_address):
             f"name={_rule_name(ip_address)}", "dir=in", "action=block",
             f"remoteip={ip_address}",
         ]
-    return ["iptables", "-A", "INPUT", "-s", ip_address, "-j", "DROP"]
+    return ["iptables", "-A", "INPUT", "-s", ip_address, "-j", "DROP",
+            "-m", "comment", "--comment", RULE_COMMENT]
 
 
 def _execute_block(ip_address, attack_type, port, response_time):
@@ -204,7 +221,10 @@ def _unblock_command(ip_address):
     if _IS_WINDOWS:
         return ["netsh", "advfirewall", "firewall", "delete", "rule",
                 f"name={_rule_name(ip_address)}"]
-    return ["iptables", "-D", "INPUT", "-s", ip_address, "-j", "DROP"]
+    # The same spec as the install, comment included: `-D` matches on the
+    # full rule, so a removal that omits any part of it silently fails.
+    return ["iptables", "-D", "INPUT", "-s", ip_address, "-j", "DROP",
+            "-m", "comment", "--comment", RULE_COMMENT]
 
 
 def _list_command():
@@ -232,11 +252,19 @@ def parse_blocked(output):
     else:
         for line in output.splitlines():
             parts = line.split()
-            if "-s" in parts and "DROP" in parts:
-                address = parts[parts.index("-s") + 1]
-                address = address.split("/")[0]
-                if address not in found:
-                    found.append(address)
+            # The comment is required, not optional. It is what distinguishes
+            # this IPS's rules from the operator's, and without it `--all`
+            # deletes rules it never created.
+            if RULE_COMMENT not in line:
+                continue
+            if "-s" not in parts or "DROP" not in parts:
+                continue
+            address = parts[parts.index("-s") + 1]
+            # The prefix is preserved. Stripping "/8" produced a /32 address
+            # whose `-D` could never match the /8 rule it came from, so the
+            # removal reported success having done nothing.
+            if address not in found:
+                found.append(address)
     return found
 
 
@@ -266,16 +294,21 @@ def unblock_ip(ip_address, runner=_default_runner):
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"could not remove the rule: {exc}") from exc
 
-    with _blocked_lock:
-        BLOCKED_IPS.discard(ip_address)
-
     if result.returncode == 0:
+        # Cleared only now. It used to be discarded before the return code
+        # was checked, so a failed removal cleared the in-process record
+        # while the firewall rule stood -- the IPS then believed the address
+        # was unblocked and would not re-block it.
+        with _blocked_lock:
+            BLOCKED_IPS.discard(ip_address)
         log_event(f"Unblocked {ip_address}", event_type="INFO",
                   src_ip=ip_address)
         return True
 
     text = ((result.stderr or "") + (result.stdout or "")).lower()
     if "no rules match" in text or "does a matching rule exist" in text:
+        with _blocked_lock:
+            BLOCKED_IPS.discard(ip_address)
         return False
     raise RuntimeError(
         f"failed to remove the rule for {ip_address} "

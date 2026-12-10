@@ -10,7 +10,6 @@ is the only write path, and it is strictly input, not control: no endpoint
 can change a rule, the mode, or a firewall entry, and injection never invokes
 the real firewall backend. A monitoring surface must never become a control
 surface — a misused dashboard still cannot unblock attackers or disable rules.
-Injection can be disabled entirely with IPS_DASHBOARD_ALLOW_INJECT=0.
 """
 from __future__ import annotations
 
@@ -22,7 +21,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 # Allow `python dashboard/app.py` as well as `python -m dashboard.app`.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from dashboard import injector, log_reader
+from dashboard import log_reader
 
 # Reuse the exact path the IPS writes to (honours the IPS_LOG_FILE override),
 # so pointing the dashboard at the wrong file is impossible by default.
@@ -36,7 +35,6 @@ MAX_EVENTS = int(os.environ.get("IPS_DASHBOARD_MAX_EVENTS", "5000"))
 
 # Injection is on by default for demos; set to 0 to serve a pure read-only
 # monitoring view with no way to submit traffic at all.
-ALLOW_INJECT = os.environ.get("IPS_DASHBOARD_ALLOW_INJECT", "1") != "0"
 
 app = Flask(__name__, static_folder="static")
 
@@ -85,37 +83,23 @@ def stream():
 
 
 
-@app.route("/api/inject/presets")
-def inject_presets():
-    """Ports and ready-made example payloads for the injection panel."""
-    return jsonify({
-        "enabled": ALLOW_INJECT,
-        "ports": injector.monitored_ports(),
-        "presets": injector.attack_presets(),
-    })
-
-
-@app.route("/api/inject", methods=["POST"])
-def inject():
-    """Feed one synthetic request through the real IPS detection pipeline.
-
-    Returns what the IPS decided (matched signature, detection latency,
-    whether the threshold produced a simulated block). The logged event also
-    reaches the live feed over SSE, so the analyst sees it land in real time.
-    """
-    if not ALLOW_INJECT:
-        return jsonify({"error": "injection is disabled on this dashboard"}), 403
-
-    data = request.get_json(silent=True) or {}
-    try:
-        result = injector.inject(
-            payload=data.get("payload"),
-            port=data.get("port"),
-            src_ip=data.get("src_ip"),
-        )
-    except injector.InjectionError as exc:
-        return jsonify({"error": str(exc)}), 400
-    return jsonify(result)
+# The injection routes were removed.
+#
+# `POST /api/inject` took a caller-chosen source address and appended
+# `[ALERT]` and `[BLOCK]` lines to ips_events.log -- the file this project
+# calls its source of forensic truth -- with no authentication and enabled by
+# default. The SIEM then mapped those lines into stored events reading
+# action=Denied, disposition=Blocked, confidence=High, and a firewall_rule
+# naming a DROP that was never installed. The only marker was the word
+# "(injected)" inside a free-text message, and nothing downstream filtered on
+# it, so "how many of my detections were actually enforced" -- the question
+# the alert/block distinction exists to answer -- became unanswerable.
+#
+# It also broke this project's own rule that the dashboard is read-only.
+#
+# Nothing is lost by deleting it: `tools/traffic_simulator.py` generates
+# realistic traffic through the same matcher and threshold logic without
+# writing fiction into the forensic log.
 
 
 def _open_browser(url: str) -> None:

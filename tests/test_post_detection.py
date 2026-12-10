@@ -143,13 +143,33 @@ def test_unblock_removes_the_rule_block_installs(monkeypatch):
 
 
 @pytest.mark.parametrize("windows,output,expected", [
+    # The POSIX fixture now contains FOUR rules the operator installed and
+    # two the IPS did. That is the whole point: the previous fixture held
+    # only rules the IPS would have added, so a parser matching "any line
+    # with -s and DROP" looked correct. On a real host it reported three
+    # addresses it had never blocked, and `unblock.py --all` would have
+    # deleted the operator's rule for 192.168.1.50.
     (False,
-     "-A INPUT -s 198.51.100.4/32 -j DROP\n"
-     "-A INPUT -s 192.0.2.9/32 -j DROP\n"
+     "-A INPUT -i lo -j ACCEPT\n"
+     "-A INPUT -s 10.0.0.0/8 -j DROP\n"
+     "-A INPUT -s 192.168.1.50/32 -j DROP\n"
+     "-A INPUT -p tcp --dport 22 -s 203.0.113.5/32 -j DROP\n"
+     '-A INPUT -s 198.51.100.4/32 -j DROP -m comment --comment "IPS Block"\n'
+     '-A INPUT -s 192.0.2.9/32 -j DROP -m comment --comment "IPS Block"\n',
+     ["198.51.100.4/32", "192.0.2.9/32"]),
+    # Nothing of ours present: an operator's DROP rules must not be claimed.
+    (False,
+     "-A INPUT -s 10.0.0.0/8 -j DROP\n"
      "-A INPUT -i lo -j ACCEPT\n",
-     ["198.51.100.4", "192.0.2.9"]),
-    (False, "-A INPUT -i lo -j ACCEPT\n", []),
-    # netsh output, as `show rule name=all` prints it.
+     []),
+    # The prefix is preserved. Stripping "/8" produced a /32 whose `-D` could
+    # never match the /8 rule it came from, so removal reported success and
+    # did nothing.
+    (False,
+     '-A INPUT -s 172.16.0.0/12 -j DROP -m comment --comment "IPS Block"\n',
+     ["172.16.0.0/12"]),
+    # netsh output, as `show rule name=all` prints it. Already scoped by the
+    # rule name, which is why the Windows branch was never wrong.
     (True,
      "Rule Name:                            IPS Block 198.51.100.4\n"
      "----------------------------------------------------------------------\n"
@@ -169,10 +189,44 @@ def test_parse_blocked_reads_the_firewalls_own_output(monkeypatch, windows,
                                                       output, expected):
     """Parsed from the firewall, not from in-process state: the rules outlive
     the process that installed them, which is the entire reason this is
-    needed. The netsh cases are here because that output format cannot be
-    exercised on Linux and is the one that matters for a Windows live run."""
+    needed. And only OUR rules -- identified by the comment the install
+    stamps on them."""
     monkeypatch.setattr(pd, "_IS_WINDOWS", windows)
     assert pd.parse_blocked(output) == expected
+
+
+def test_install_and_removal_specs_are_identical():
+    """`iptables -D` matches on the whole rule, so a removal that omits any
+    part of the install spec -- the comment, a port match -- silently fails.
+    """
+    import pytest as _pytest
+
+    for windows in (False,):
+        install = pd._block_command("198.51.100.4")
+        remove = pd._unblock_command("198.51.100.4")
+        assert pd.RULE_COMMENT in " ".join(install)
+        assert pd.RULE_COMMENT in " ".join(remove)
+        assert install[2:] == remove[2:], (install, remove)
+
+
+def test_a_failed_removal_keeps_the_address_marked_blocked(monkeypatch):
+    """It used to discard the in-process record before checking the return
+    code, so a removal that failed on permissions cleared the IPS's memory
+    while the firewall rule stood -- and the IPS would then never re-block
+    that address."""
+    monkeypatch.setattr(pd, "_IS_WINDOWS", False)
+    pd.BLOCKED_IPS.add("198.51.100.4")
+    try:
+        def runner(cmd, timeout=10):
+            return _FakeResult(returncode=4, stderr="Permission denied")
+
+        import pytest as _pytest
+        with _pytest.raises(RuntimeError):
+            pd.unblock_ip("198.51.100.4", runner=runner)
+        assert "198.51.100.4" in pd.BLOCKED_IPS, (
+            "a failed removal must not clear the record")
+    finally:
+        pd.BLOCKED_IPS.discard("198.51.100.4")
 
 
 def test_unblock_is_idempotent(monkeypatch):
