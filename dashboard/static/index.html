@@ -260,5 +260,21 @@ loadPresets();
 
 backfill().then(() => { connect(); refreshStats(); setInterval(refreshStats, 5000); });
 </script>
+<div id="soc-link" style="position:fixed;right:14px;bottom:14px;z-index:99;
+     font:11px ui-monospace,Menlo,Consolas,monospace">
+  <a href="http://127.0.0.1:5100/" target="_blank" rel="noopener"
+     style="color:#58a6ff;text-decoration:none;border:1px solid #30363d;
+            border-radius:6px;padding:5px 10px;background:#161b22">
+    unified SOC view &#8599;
+  </a>
+</div>
+<script>
+// This console shows one sensor. The unified view at :5100 reads the shared
+// store and is the only place both sensors -- and the correlation between
+// them -- are visible. Hidden if soc-platform is not running, so a standalone
+// clone never shows a dead link.
+fetch('http://127.0.0.1:5100/api/filters', {mode:'cors'})
+  .catch(() => { const el = document.getElementById('soc-link'); if(el) el.remove(); });
+</script>
 </body>
 </html>

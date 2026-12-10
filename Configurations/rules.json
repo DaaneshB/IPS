@@ -1,172 +1,979 @@
 [
     {
         "name": "SQL Injection (Union Based)",
-        "pattern": "UNION",
-        "ports": [80, 8080, 443, 3306, 5432]
+        "pattern": "union select",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [1]",
+        "pattern": "union all select",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [2]",
+        "pattern": "union%20select",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
     },
     {
         "name": "SQL Injection (Boolean Blind)",
         "pattern": "' OR '1'='1",
-        "ports": [80, 8080, 443, 3306, 5432]
-    },
-    {
-        "name": "SQL Injection (Time-Based)",
-        "pattern": "WAITFOR DELAY",
-        "ports": [80, 8080, 443, 3306, 5432]
-    },
-    {
-        "name": "SQL Injection (Stacked Queries)",
-        "pattern": "; DROP TABLE",
-        "ports": [80, 8080, 443, 3306, 5432]
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
     },
     {
         "name": "SQL Injection (Comment-Based)",
         "pattern": "' OR 1=1--",
-        "ports": [80, 8080, 443, 3306, 5432]
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [5]",
+        "pattern": " or 1=1",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [6]",
+        "pattern": "'--",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection (Time-Based)",
+        "pattern": "WAITFOR DELAY",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection (Stacked Queries)",
+        "pattern": "; DROP TABLE",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [9]",
+        "pattern": "sleep(",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [10]",
+        "pattern": "benchmark(",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
     },
     {
         "name": "Cross-Site Scripting (XSS)",
-        "pattern": "<script>",
-        "ports": [80, 8080, 443]
+        "pattern": "<script",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "JavaScript Event Handler Injection",
         "pattern": "javascript:",
-        "ports": [80, 8080, 443]
+        "ports": [
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "SVG/XML Injection (XSS)",
         "pattern": "<svg onload=",
-        "ports": [80, 8080, 443]
+        "ports": [
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "HTML5 Event Handler Injection",
         "pattern": "onerror=alert",
-        "ports": [80, 8080, 443]
+        "ports": [
+            80,
+            443,
+            8080
+        ]
     },
     {
-        "name": "Directory Traversal (Linux)",
-        "pattern": "/etc/shadow",
-        "ports": [80, 8080, 443, 21]
+        "name": "Cross-Site Scripting Attempt [4]",
+        "pattern": "onerror=",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Cross-Site Scripting Attempt [5]",
+        "pattern": "onload=",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Cross-Site Scripting Attempt [6]",
+        "pattern": "<img src=x",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Cross-Site Scripting Attempt [7]",
+        "pattern": "document.cookie",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Path Traversal Dot-Dot",
+        "pattern": "../../",
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Path Traversal Attempt [1]",
+        "pattern": "..\\..\\",
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Path Traversal Attempt [2]",
+        "pattern": "../..\\",
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Path Traversal Attempt [3]",
+        "pattern": "..%2f..%2f",
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Path Traversal Attempt [4]",
+        "pattern": "%2e%2e%2f%2e%2e%2f",
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Path Traversal Attempt [5]",
+        "pattern": "..%252f",
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "Directory Traversal (Windows)",
         "pattern": "\\windows\\system32",
-        "ports": [80, 8080, 443, 21]
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
     },
     {
-        "name": "Path Traversal Dot-Dot",
-        "pattern": "../",
-        "ports": [80, 8080, 443, 21]
+        "name": "Path Traversal (Absolute Path)",
+        "pattern": "/proc/self/environ",
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Path Traversal Attempt [8]",
+        "pattern": "/proc/self/cmdline",
+        "ports": [
+            21,
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "Password File Access (Linux)",
         "pattern": "/etc/passwd",
-        "ports": [80, 8080, 443, 21, 22]
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
     },
     {
-        "name": "Automated SQL Scanner (sqlmap)",
-        "pattern": "User-Agent: sqlmap",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "Nikto Web Scanner",
-        "pattern": "User-Agent: Nikto",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "Nmap Service Scan",
-        "pattern": "Nmap NSE",
-        "ports": [80, 8080, 443, 22]
-    },
-    {
-        "name": "Burp Suite Scanner",
-        "pattern": "User-Agent: Mozilla/5.0 (compatible; burp",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "PHP Reverse Shell",
-        "pattern": "c99.php",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "PHP Web Shell Upload",
-        "pattern": "<?php system",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "Remote Code Execution (Log4j)",
-        "pattern": "${jndi:",
-        "ports": [80, 8080, 8443]
-    },
-    {
-        "name": "RCE (Bash Injection)",
-        "pattern": "$(whoami)",
-        "ports": [80, 8080, 443, 22]
-    },
-    {
-        "name": "Command Injection (Linux)",
-        "pattern": "; rm -rf /",
-        "ports": [80, 8080, 443, 22]
-    },
-    {
-        "name": "Command Injection (Windows)",
-        "pattern": "cmd.exe /c",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "Command Injection (Backtick)",
-        "pattern": "`id`",
-        "ports": [80, 8080, 443, 22]
-    },
-    {
-        "name": "Perl Command Injection",
-        "pattern": "system(",
-        "ports": [80, 8080, 443]
+        "name": "Directory Traversal (Linux)",
+        "pattern": "/etc/shadow",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "Private Key Theft (RSA)",
         "pattern": "-----BEGIN RSA PRIVATE KEY-----",
-        "ports": [80, 8080, 21, 22, 25]
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "Private Key Theft (OpenSSH)",
         "pattern": "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "ports": [22, 21]
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "AWS Credentials Exposure",
         "pattern": "AKIA",
-        "ports": [80, 8080, 443]
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Credential or Secret Exposure [5]",
+        "pattern": ".aws/credentials",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Credential or Secret Exposure [6]",
+        "pattern": "id_rsa",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
     },
     {
         "name": "Database Connection String Leak",
-        "pattern": "password=",
-        "ports": [80, 8080, 443]
+        "pattern": "jdbc:",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
     },
     {
-        "name": "FTP Bounce Attack",
-        "pattern": "PORT 127,0,0,1",
-        "ports": [21]
+        "name": "Credential or Secret Exposure [8]",
+        "pattern": "mongodb://",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
     },
     {
-        "name": "SSH Brute Force Indicator",
-        "pattern": "SSH-2.0-libssh",
-        "ports": [22]
+        "name": "Credential or Secret Exposure [9]",
+        "pattern": "postgres://",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Credential or Secret Exposure [10]",
+        "pattern": "Data Source=",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Credential or Secret Exposure [11]",
+        "pattern": ";password=",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Credential or Secret Exposure [12]",
+        "pattern": "&password=root",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "RCE (Bash Injection)",
+        "pattern": "$(whoami)",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Command Injection (Linux)",
+        "pattern": "; rm -rf /",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Command Injection (Windows)",
+        "pattern": "cmd.exe /c",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Command Injection (Backtick)",
+        "pattern": "`id`",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Perl Command Injection",
+        "pattern": "system(",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [5]",
+        "pattern": ";cat ",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [6]",
+        "pattern": "&&whoami",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [7]",
+        "pattern": "|id",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [8]",
+        "pattern": ";id",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [9]",
+        "pattern": "$(id)",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [10]",
+        "pattern": "/bin/sh -c",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [11]",
+        "pattern": "powershell -enc",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "PHP Reverse Shell",
+        "pattern": "c99.php",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "PHP Web Shell Upload",
+        "pattern": "<?php system",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Web Shell Upload or Invocation [2]",
+        "pattern": "r57.php",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Web Shell Upload or Invocation [3]",
+        "pattern": "eval($_POST",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Web Shell Upload or Invocation [4]",
+        "pattern": "eval($_GET",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Web Shell Upload or Invocation [5]",
+        "pattern": "shell.jsp",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Web Shell Upload or Invocation [6]",
+        "pattern": "cmd.aspx",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Remote Code Execution (Log4j)",
+        "pattern": "${jndi:",
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
+    },
+    {
+        "name": "Public Application Exploitation [1]",
+        "pattern": "jndi:ldap://",
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
+    },
+    {
+        "name": "Public Application Exploitation [2]",
+        "pattern": "jndi:rmi://",
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
+    },
+    {
+        "name": "Public Application Exploitation [3]",
+        "pattern": "jndi:dns://",
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
+    },
+    {
+        "name": "Public Application Exploitation [4]",
+        "pattern": "${lower:j",
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
     },
     {
         "name": "XML External Entity (XXE)",
         "pattern": "<!ENTITY",
-        "ports": [80, 8080, 443]
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
     },
     {
-        "name": "Path Traversal (Absolute Path)",
-        "pattern": "/dev/",
-        "ports": [80, 8080, 443, 21]
+        "name": "Public Application Exploitation [6]",
+        "pattern": "SYSTEM \"file://",
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
     },
     {
         "name": "LDAP Injection",
         "pattern": "*)(uid=*",
-        "ports": [389, 636, 80, 8080]
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
+    },
+    {
+        "name": "Public Application Exploitation [8]",
+        "pattern": "*)(objectClass=*",
+        "ports": [
+            80,
+            389,
+            443,
+            636,
+            8080,
+            8443
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [0]",
+        "pattern": "php://filter",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [1]",
+        "pattern": "php://input",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [2]",
+        "pattern": "file://",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [3]",
+        "pattern": "data://text/plain",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [4]",
+        "pattern": "expect://",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [5]",
+        "pattern": "page=http",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [6]",
+        "pattern": "file=http",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [7]",
+        "pattern": "include=http",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [8]",
+        "pattern": "template=http",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [9]",
+        "pattern": "path=http",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Local or Remote File Inclusion [10]",
+        "pattern": "doc=http",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "SSH Brute Force Indicator",
+        "pattern": "SSH-2.0-libssh",
+        "ports": [
+            21,
+            22,
+            80,
+            443
+        ]
+    },
+    {
+        "name": "Brute Force Indicator [1]",
+        "pattern": "SSH-2.0-Go",
+        "ports": [
+            21,
+            22,
+            80,
+            443
+        ]
+    },
+    {
+        "name": "Brute Force Indicator [2]",
+        "pattern": "hydra",
+        "ports": [
+            21,
+            22,
+            80,
+            443
+        ]
+    },
+    {
+        "name": "Brute Force Indicator [3]",
+        "pattern": "medusa/",
+        "ports": [
+            21,
+            22,
+            80,
+            443
+        ]
+    },
+    {
+        "name": "Brute Force Indicator [4]",
+        "pattern": "patator",
+        "ports": [
+            21,
+            22,
+            80,
+            443
+        ]
+    },
+    {
+        "name": "Nmap Service Scan",
+        "pattern": "Nmap NSE",
+        "ports": [
+            21,
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Network Service Discovery [1]",
+        "pattern": "Nmap Scripting Engine",
+        "ports": [
+            21,
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "FTP Bounce Attack",
+        "pattern": "PORT 127,0,0,1",
+        "ports": [
+            21,
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Network Service Discovery [3]",
+        "pattern": "masscan",
+        "ports": [
+            21,
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Automated SQL Scanner (sqlmap)",
+        "pattern": "User-Agent: sqlmap",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Nikto Web Scanner",
+        "pattern": "User-Agent: Nikto",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Burp Suite Scanner",
+        "pattern": "User-Agent: Mozilla/5.0 (compatible; burp",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Automated Scanner Payload Signature [3]",
+        "pattern": "sqlmap/",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Automated Scanner Payload Signature [4]",
+        "pattern": "Nikto/",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Automated Scanner Payload Signature [5]",
+        "pattern": "nuclei/",
+        "ports": [
+            80,
+            443,
+            8080
+        ]
     }
 ]

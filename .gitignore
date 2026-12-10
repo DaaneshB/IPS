@@ -6,7 +6,22 @@ __pycache__/
 
 # IPS runtime artifacts
 *.log
+*.db
+*.db-journal
 
 # Virtual environments
 .venv/
 venv/
+
+# Editor state, not project configuration. `scripts/setup-venvs.ps1` writes
+# .vscode/settings.json so VS Code picks up this project's own interpreter;
+# that is a local convenience and belongs to whoever is editing, not to the
+# repository. Already ignored in the root project.
+.vscode/
+.idea/
+
+# Per-task plan documents: untracked, matching the root project. They record
+# how a change was arrived at, which is worth keeping on disk and is not what
+# a reader of this repository is looking for. Not a blanket *.md rule --
+# README.md and AGENTS.md stay tracked.
+/docs/plans/

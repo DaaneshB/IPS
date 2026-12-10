@@ -2,6 +2,8 @@
 import subprocess
 import types
 
+import pytest
+
 import Handling.post_detection as pd
 
 
@@ -108,3 +110,120 @@ def test_execute_block_does_not_mark_when_firewall_fails(tmp_path, monkeypatch):
 
     pd._execute_block("198.51.100.5", "SQLi", 80, 0.01)
     assert pd._is_blocked("198.51.100.5") is False
+
+
+# ---------------------------------------------------------------------------
+# Undoing a block
+# ---------------------------------------------------------------------------
+
+class _FakeResult:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_unblock_removes_the_rule_block_installs(monkeypatch):
+    """The two commands must be inverses. If they drift, the IPS installs
+    rules it cannot remove -- which is the state it shipped in."""
+    for windows in (True, False):
+        monkeypatch.setattr(pd, "_IS_WINDOWS", windows)
+        install = pd._block_command("198.51.100.4")
+        remove = pd._unblock_command("198.51.100.4")
+        if windows:
+            assert install[:4] == ["netsh", "advfirewall", "firewall", "add"]
+            assert remove[:5] == ["netsh", "advfirewall", "firewall",
+                                  "delete", "rule"]
+            name = f"name={pd._rule_name('198.51.100.4')}"
+            assert name in install and name in remove, (install, remove)
+        else:
+            assert install[:2] == ["iptables", "-A"]
+            assert remove[:2] == ["iptables", "-D"]
+            assert install[2:] == remove[2:], "the rule spec must be identical"
+
+
+@pytest.mark.parametrize("windows,output,expected", [
+    (False,
+     "-A INPUT -s 198.51.100.4/32 -j DROP\n"
+     "-A INPUT -s 192.0.2.9/32 -j DROP\n"
+     "-A INPUT -i lo -j ACCEPT\n",
+     ["198.51.100.4", "192.0.2.9"]),
+    (False, "-A INPUT -i lo -j ACCEPT\n", []),
+    # netsh output, as `show rule name=all` prints it.
+    (True,
+     "Rule Name:                            IPS Block 198.51.100.4\n"
+     "----------------------------------------------------------------------\n"
+     "Enabled:                              Yes\n"
+     "Direction:                            In\n"
+     "Action:                               Block\n"
+     "\n"
+     "Rule Name:                            Core Networking - DNS (UDP-Out)\n"
+     "Enabled:                              Yes\n"
+     "\n"
+     "Rule Name:                            IPS Block 192.0.2.9\n"
+     "Action:                               Block\n",
+     ["198.51.100.4", "192.0.2.9"]),
+    (True, "Rule Name:   Core Networking - DNS (UDP-Out)\n", []),
+])
+def test_parse_blocked_reads_the_firewalls_own_output(monkeypatch, windows,
+                                                      output, expected):
+    """Parsed from the firewall, not from in-process state: the rules outlive
+    the process that installed them, which is the entire reason this is
+    needed. The netsh cases are here because that output format cannot be
+    exercised on Linux and is the one that matters for a Windows live run."""
+    monkeypatch.setattr(pd, "_IS_WINDOWS", windows)
+    assert pd.parse_blocked(output) == expected
+
+
+def test_unblock_is_idempotent(monkeypatch):
+    """Removing a rule that is not there is success. Anyone cleaning up after
+    a live run should not have to know which addresses are still blocked."""
+    monkeypatch.setattr(pd, "_IS_WINDOWS", False)
+    calls = []
+
+    def runner(cmd, timeout=10):
+        calls.append(cmd)
+        return _FakeResult(
+            returncode=1,
+            stderr="iptables: Bad rule (does a matching rule exist in that chain?)")
+
+    assert pd.unblock_ip("198.51.100.4", runner=runner) is False
+    assert calls, "the command was never run"
+
+
+def test_unblock_raises_on_a_real_failure(monkeypatch):
+    """A permission error must not read as 'already gone'. Reporting success
+    there would leave a block in place and tell the operator it was clear."""
+    monkeypatch.setattr(pd, "_IS_WINDOWS", False)
+
+    def runner(cmd, timeout=10):
+        return _FakeResult(returncode=4,
+                           stderr="iptables: Permission denied (you must be root)")
+
+    with pytest.raises(RuntimeError, match="Permission denied"):
+        pd.unblock_ip("198.51.100.4", runner=runner)
+
+
+def test_unblock_clears_the_in_process_cache(monkeypatch):
+    """Otherwise the IPS keeps thinking an address is blocked and never
+    re-blocks it after a genuine unblock."""
+    monkeypatch.setattr(pd, "_IS_WINDOWS", False)
+    pd.BLOCKED_IPS.add("198.51.100.4")
+    try:
+        pd.unblock_ip(
+            "198.51.100.4", runner=lambda cmd, timeout=10: _FakeResult(0))
+        assert "198.51.100.4" not in pd.BLOCKED_IPS
+    finally:
+        pd.BLOCKED_IPS.discard("198.51.100.4")
+
+
+def test_list_blocked_reports_a_failure_rather_than_an_empty_list(monkeypatch):
+    """"Nothing is blocked" and "I could not look" must not be the same
+    answer -- the second is how an operator concludes a cleanup worked."""
+    monkeypatch.setattr(pd, "_IS_WINDOWS", False)
+
+    def runner(cmd, timeout=10):
+        return _FakeResult(returncode=3, stderr="Permission denied")
+
+    with pytest.raises(RuntimeError, match="could not read firewall rules"):
+        pd.list_blocked(runner=runner)

@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ips-sensor"
+version = "0.1.0"
+description = "Signature-based intrusion prevention system: inline packet inspection, Aho-Corasick matching, firewall response"
+requires-python = ">=3.10"
+dependencies = [
+    "scapy>=2.4.5",
+    "pyahocorasick>=2.1.0",
+]
+
+[project.optional-dependencies]
+# The dashboard and the demo tooling. The capture path needs neither.
+dashboard = ["flask>=3.0.0"]
+dev = ["pytest>=7.0.0", "flask>=3.0.0"]
+
+# Why this file exists at all.
+#
+# The modules import each other as top-level packages -- `import
+# Configurations.config`, `from Handling.matcher import ...` -- which only
+# resolves when the repository root happens to be on sys.path. That made the
+# project runnable exactly one way:
+#
+#     cd <repo> && python -m Handling.sniffer        worked
+#     python Handling/sniffer.py                     ModuleNotFoundError
+#     python C:\path\to\IPS\Handling\sniffer.py      ModuleNotFoundError
+#
+# Running a script puts the *script's* directory on sys.path, not the
+# repository root, so the obvious invocation was the broken one. Declaring
+# the packages and installing with `pip install -e .` makes every form work,
+# and gives the entry points below so none of them need a path at all.
+[project.scripts]
+ips-sniffer = "Handling.sniffer:_main"
+ips-unblock = "tools.unblock:main"
+ips-simulate = "tools.traffic_simulator:main"
+
+[tool.setuptools.packages.find]
+# Explicit: this is a flat layout with several top-level directories, and
+# setuptools refuses to guess which are packages when there is more than one.
+include = ["Handling*", "Configurations*", "dashboard*", "tools*"]
+
+[tool.setuptools.package-data]
+Configurations = ["*.json"]

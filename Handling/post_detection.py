@@ -179,3 +179,106 @@ def block_ip(ip_address, attack_type=None, port=None, response_time=None):
         return
     _ensure_blocker_started()
     _block_queue.put((ip_address, attack_type, port, response_time))
+
+# ---------------------------------------------------------------------------
+# Undoing a block
+# ---------------------------------------------------------------------------
+#
+# This did not exist. Blocks were installed and never removed, and on Windows
+# a `netsh advfirewall` rule survives a reboot -- so a single false positive
+# on a live capture left a permanent inbound-block rule with no tooling to
+# find it, let alone remove it. An IPS that can only ever add rules is not
+# finished.
+#
+# `runner` is injectable so the command construction and parsing are testable
+# without touching a real firewall, which is the only way this gets covered on
+# a machine where the tests are not run as root.
+
+
+def _default_runner(cmd, timeout=10):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def _unblock_command(ip_address):
+    """The command that removes the rule `_block_command` installs."""
+    if _IS_WINDOWS:
+        return ["netsh", "advfirewall", "firewall", "delete", "rule",
+                f"name={_rule_name(ip_address)}"]
+    return ["iptables", "-D", "INPUT", "-s", ip_address, "-j", "DROP"]
+
+
+def _list_command():
+    if _IS_WINDOWS:
+        return ["netsh", "advfirewall", "firewall", "show", "rule", "name=all"]
+    return ["iptables", "-S", "INPUT"]
+
+
+def parse_blocked(output):
+    """Source addresses this IPS has blocked, read back from the firewall.
+
+    Parsed from the firewall's own output rather than from in-process state,
+    because the rules outlive the process that added them -- which is the
+    whole reason this is needed.
+    """
+    found = []
+    if _IS_WINDOWS:
+        for line in output.splitlines():
+            # "Rule Name:   IPS Block 198.51.100.4"
+            marker = "IPS Block "
+            if marker in line:
+                candidate = line.split(marker, 1)[1].strip()
+                if candidate and candidate not in found:
+                    found.append(candidate)
+    else:
+        for line in output.splitlines():
+            parts = line.split()
+            if "-s" in parts and "DROP" in parts:
+                address = parts[parts.index("-s") + 1]
+                address = address.split("/")[0]
+                if address not in found:
+                    found.append(address)
+    return found
+
+
+def list_blocked(runner=_default_runner):
+    """Addresses currently blocked by rules this IPS installed."""
+    try:
+        result = runner(_list_command())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"could not read firewall rules: {exc}") from exc
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"could not read firewall rules (exit {result.returncode}): "
+            f"{(result.stderr or result.stdout or '').strip()}"
+        )
+    return parse_blocked(result.stdout or "")
+
+
+def unblock_ip(ip_address, runner=_default_runner):
+    """Remove the block on one address. Returns True when a rule went away.
+
+    Idempotent: removing a rule that is not there is success, not an error.
+    Anyone cleaning up after a live run should not have to care which
+    addresses are still blocked.
+    """
+    try:
+        result = runner(_unblock_command(ip_address))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"could not remove the rule: {exc}") from exc
+
+    with _blocked_lock:
+        BLOCKED_IPS.discard(ip_address)
+
+    if result.returncode == 0:
+        log_event(f"Unblocked {ip_address}", event_type="INFO",
+                  src_ip=ip_address)
+        return True
+
+    text = ((result.stderr or "") + (result.stdout or "")).lower()
+    if "no rules match" in text or "does a matching rule exist" in text:
+        return False
+    raise RuntimeError(
+        f"failed to remove the rule for {ip_address} "
+        f"(exit {result.returncode}): "
+        f"{((result.stderr or result.stdout) or '').strip()}"
+    )

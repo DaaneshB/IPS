@@ -3,10 +3,20 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Optional
 
+# The distribution is named `pyahocorasick`; the module it installs is named
+# `ahocorasick`. This imported the distribution name, which never exists as a
+# module -- so AHOCORASICK_AVAILABLE was False on every machine this has ever
+# run on, including ones where the dependency was installed and importable.
+#
+# The IPS therefore advertised O(n+z) Aho-Corasick multi-pattern matching in
+# its README and its startup banner while always running the naive fallback.
+# Nothing errored: `pip install pyahocorasick` succeeds, and the try/except
+# turned the wrong name into a silent downgrade.
 try:
-    import pyahocorasick
+    import ahocorasick
     AHOCORASICK_AVAILABLE = True
-except ImportError:
+except ImportError:  # pragma: no cover - exercised by the fallback tests
+    ahocorasick = None
     AHOCORASICK_AVAILABLE = False
 
 
@@ -29,7 +39,7 @@ class PatternMatcher:
         self._on_error = on_error
 
         if self.use_ahocorasick:
-            self.automaton = pyahocorasick.Automaton()
+            self.automaton = ahocorasick.Automaton()
             for idx, rule in enumerate(rules):
                 pattern = self._folded_patterns[idx]
                 if not pattern:

@@ -10,6 +10,7 @@ import Configurations.config as config
 from Handling.matcher import AHOCORASICK_AVAILABLE, PatternMatcher
 from Handling.metrics import PerformanceMetrics, ThresholdTracker
 from Handling.post_detection import log_event, block_ip
+from Handling import siem
 from scapy.all import sniff, IP, TCP, UDP, Raw
 
 if not AHOCORASICK_AVAILABLE:
@@ -49,10 +50,31 @@ def _process_packet(payload: str, src_ip: str, dst_port: int) -> None:
         )
 
         if src_ip in config.ALLOWED_IPS:
+            # Allow-listed: still emit, as observed. Suppressing it entirely
+            # would make an allow-list entry indistinguishable from a
+            # detection gap when reviewing SIEM coverage.
+            siem.emit_detection(
+                rule=matched_rule, src_ip=src_ip, dst_port=dst_port,
+                payload=payload, blocked=False, response_time_s=detection_time,
+            )
             return
 
-        if config.MODE == "block" and threshold_tracker.should_block(src_ip):
+        # Evaluated once and reused: should_block() advances the sliding
+        # window, so calling it a second time for the SIEM would double-count
+        # the hit and trip the threshold early.
+        will_block = config.MODE == "block" and threshold_tracker.should_block(src_ip)
+
+        if will_block:
             block_ip(src_ip, attack_type=matched_rule["name"], port=dst_port, response_time=detection_time)
+
+        # Carries the block *decision*, not the firewall result -- block_ip()
+        # is asynchronous and the outcome isn't known yet. A failed block still
+        # surfaces: post_detection logs it as ERROR, which soc_core.mappers.ops
+        # turns into a block_failure on the sensor-health panel.
+        siem.emit_detection(
+            rule=matched_rule, src_ip=src_ip, dst_port=dst_port,
+            payload=payload, blocked=will_block, response_time_s=detection_time,
+        )
 
 
 def _worker() -> None:
@@ -110,7 +132,16 @@ def _print_startup_banner() -> None:
 
     algo_type = "Aho-Corasick" if pattern_matcher.use_ahocorasick else "Naive String Matching"
     log_event(f"Pattern matcher initialized using {algo_type} algorithm", event_type="INFO")
-    log_event(f"IPS started on interface {config.INTERFACE}", event_type="INFO")
+    scope = "loopback" if config.is_loopback_interface(config.INTERFACE) else "LIVE TRAFFIC"
+    log_event(f"IPS started on interface {config.INTERFACE} ({scope})",
+              event_type="INFO")
+    if config.MODE == "block":
+        log_event("Response: BLOCK -- detections install firewall rules. "
+                  "Undo with: python tools/unblock.py --all",
+                  event_type="INFO")
+    else:
+        log_event("Response: ALERT only -- detections are logged, no firewall "
+                  "rules are installed", event_type="INFO")
     log_event(f"Loaded {len(config.RULES)} attack signatures", event_type="INFO")
     log_event(
         f"Mode: {config.MODE} | Threshold: {config.THRESHOLD_COUNT} hits in {config.THRESHOLD_WINDOW_SECONDS}s | Workers: {_NUM_WORKERS}",
@@ -139,7 +170,63 @@ def _print_shutdown_summary(stats: dict[str, Any]) -> None:
     print("=" * 60 + "\n")
 
 
+def _preflight() -> str | None:
+    """Reasons not to start, as a message for the operator.
+
+    Returns None when it is safe to go. Checked before the banner, so a
+    refusal is the first and only thing printed rather than being scrolled
+    off by startup noise.
+    """
+    if config.REQUIRE_BLOCK_CONFIRMATION:
+        return (
+            f"Refusing to start.\n"
+            f"\n"
+            f"  Mode 'block' on interface {config.INTERFACE!r}, which is not "
+            f"loopback.\n"
+            f"\n"
+            f"A detection installs a real firewall rule against the source "
+            f"address.\n"
+            f"On Windows that rule persists across reboots. If a signature "
+            f"fires on\n"
+            f"your default gateway or DNS resolver, this machine loses the "
+            f"network and\n"
+            f"stays that way.\n"
+            f"\n"
+            f"Pick one:\n"
+            f"  IPS_MODE=alert                 detect and log, install "
+            f"nothing  <- start here\n"
+            f"  IPS_ALLOWED_IPS=<gw>,<dns>     never block these\n"
+            f"  IPS_CONFIRM_BLOCK=1            yes, really block on live "
+            f"traffic\n"
+            f"\n"
+            f"Anything already blocked:  python tools/unblock.py --list"
+        )
+
+    names = config.available_interfaces()
+    if names and config.INTERFACE not in names:
+        listing = "\n".join(f"    {n}" for n in names)
+        return (
+            f"Refusing to start.\n"
+            f"\n"
+            f"  Interface {config.INTERFACE!r} does not exist on this "
+            f"machine.\n"
+            f"\n"
+            f"Available:\n{listing}\n"
+            f"\n"
+            f"Set one with IPS_INTERFACE. On Windows, loopback capture needs "
+            f"the\n"
+            f"Npcap loopback adapter, which is an option in the Npcap "
+            f"installer."
+        )
+    return None
+
+
 def start_sniffing() -> None:
+    problem = _preflight()
+    if problem:
+        print(problem, file=sys.stderr)
+        raise SystemExit(2)
+
     _print_startup_banner()
 
     workers: list[threading.Thread] = []
@@ -177,7 +264,23 @@ def _is_privileged() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-if __name__ == "__main__":
+def _main() -> None:
+    """Console-script entry point (`ips-sniffer`), and the `__main__` body.
+
+    A named function so pyproject.toml can point at it, which is what lets
+    the IPS be launched without knowing where it lives on disk.
+    """
     if not _is_privileged():
-        sys.exit("Error: Run as root (Linux/macOS) or Administrator (Windows).")
+        raise SystemExit(
+            "Error: Run as root (Linux/macOS) or Administrator (Windows).")
     start_sniffing()
+
+
+if __name__ == "__main__":
+    # Running this file directly puts THIS directory on sys.path, not the
+    # repository root -- so `import Configurations.config` at the top of the
+    # file fails before execution ever reaches here. The guard below cannot
+    # fix that for itself; it is here for the case where the package is
+    # importable but the repo root is not on the path, and the real fix is
+    # `pip install -e .` plus the `ips-sniffer` entry point.
+    _main()

@@ -60,10 +60,33 @@ Detects and blocks 30+ attack patterns including:
 - Persistent file logging for threat intelligence analysis
 
 ### Performance Metrics & Monitoring
-- Real-time throughput calculation (packets/second)
+- Real-time throughput calculation (packets/second), recomputed on a wall-clock
+  interval and decaying to zero when traffic stops, so the number answers "is
+  this sensor still receiving?" rather than reporting whatever it last saw
 - Detection latency tracking (milliseconds)
 - Pre-formatted statistics summary on shutdown
 - Performance optimization via selective packet storage
+
+### Bounded threshold state
+
+Per-source threshold counters are capped (`ThresholdTracker.MAX_TRACKED`,
+default 50,000). Source addresses come off the wire and are trivially spoofed,
+so without a cap an attacker could spray random sources and exhaust the
+sensor's memory — defeating the IPS with the very traffic it exists to catch.
+Measured before the cap: 200,000 spoofed sources retained 200,000 entries and
+145 MB, in 0.7 s.
+
+Eviction is singletons-first, then least-recently-seen, so a sprayer's one-hit
+entries go before an address that is actually attacking. At the default cap a
+persistent attacker still trips the threshold at every attacker-to-spray ratio
+tested (down to 1 in 500).
+
+**The limit, stated plainly:** an attacker whose hit rate is far below the rate
+at which the cap is churning will have their counter evicted between hits and
+will not be blocked. This is inherent to bounding the state at all. It is made
+observable rather than silent — `evictions` in `get_stats()` climbs under that
+condition, and a spike there is itself the detection signal. Alert on
+`evictions`, not only on blocks.
 
 
 ### Packet Processing Pipeline
@@ -86,11 +109,117 @@ Detects and blocks 30+ attack patterns including:
 The detection engine, configuration loader, metrics, and response logic are
 covered by a pytest suite that runs without root or a live interface:
 
-```
-pip install -r REQUIREMENTS.txt
+```powershell
+.\.venv\Scripts\Activate.ps1      # created by ..\scripts\setup-venvs.ps1
 pytest
 ```
 
+This project has its own virtual environment at `IPS/.venv`, separate from
+the other two in the workspace, so a dependency it fails to declare shows up
+here rather than being silently satisfied by a neighbour. To build it from
+scratch:
+
+```powershell
+cd ..; .\scripts\setup-venvs.ps1     # all three projects
+```
+
+or by hand:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r REQUIREMENTS.txt
+```
+
+`pyahocorasick` is listed but optional -- the matcher falls back to a naive
+scan without it. **Live packet capture additionally needs
+[Npcap](https://npcap.com); the test suite and the dashboard do not**, since
+they read logs and synthetic traffic rather than an interface.
+
+
+## Running it
+
+Install once, then it runs from anywhere:
+
+```powershell
+cd IPS
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev,dashboard]"
+```
+
+or `..\scripts\setup-venvs.ps1` for this and the other two projects together.
+
+| | |
+|---|---|
+| `ips-sniffer` | live capture (needs Administrator/root) |
+| `ips-simulate --rate 8` | synthetic traffic, no privileges |
+| `ips-unblock --list` | firewall rules this IPS installed |
+| `python -m dashboard.app` | the per-sensor dashboard |
+
+Why the install step matters: the modules import each other as top-level
+packages, which only resolves when the repository root is on `sys.path`. That
+made exactly one invocation work --
+`cd IPS && python -m Handling.sniffer` -- while
+`python Handling\sniffer.py` and any absolute path failed with
+`ModuleNotFoundError: No module named 'Configurations'`, because running a
+script puts the *script's* directory on the path, not the root. The obvious
+thing to type was the broken one. `pip install -e .` fixes every form, and
+the entry points above need no path at all.
+
+## Live packet capture
+
+Needs [Npcap](https://npcap.com) on Windows (libpcap elsewhere) **and
+Administrator/root** — raw capture is privileged. Everything else in this
+repository, including the test suite and the dashboard, runs unprivileged
+against logs and synthetic traffic.
+
+### Read this before the first live run
+
+In `block` mode a detection installs a real firewall rule: `netsh advfirewall`
+on Windows, `iptables -A INPUT -s <ip> -j DROP` elsewhere. **The Windows rule
+persists across reboots.** A false positive on your own default gateway or
+DNS resolver will cut the machine's connectivity, and it will stay cut.
+
+So start in alert mode, on one interface, with the addresses you cannot
+afford to lose allowlisted:
+
+```powershell
+$env:IPS_MODE = "alert"                      # detect and log, install nothing
+$env:IPS_ALLOWED_IPS = "192.168.1.1,8.8.8.8" # gateway, resolver -- never blocked
+$env:IPS_INTERFACE = "Ethernet"              # see below
+python -m Handling.sniffer
+```
+
+`IPS_MODE` accepts `alert` or `block` and refuses anything else rather than
+guessing. Both it and `IPS_ALLOWED_IPS` used to be editable only in
+`Configurations/config.py`, which meant the safe way to start was also the
+inconvenient way.
+
+Watch what it *would* have blocked for a while. Only then switch
+`IPS_MODE=block`.
+
+### Finding the interface name
+
+`IPS_INTERFACE` defaults to `lo`, which is not a Windows interface name:
+
+```powershell
+python -c "from scapy.all import get_windows_if_list; [print(i['name']) for i in get_windows_if_list()]"
+```
+
+### Undoing blocks
+
+```powershell
+python tools/unblock.py --list             # what this IPS has blocked
+python tools/unblock.py 198.51.100.4       # remove one
+python tools/unblock.py --all              # remove every rule it installed
+python tools/unblock.py --all --dry-run    # print the commands only
+```
+
+Rules are read back from the firewall itself, not from process memory, since
+they outlive the process that installed them — which is the reason this
+exists. Removing a rule that is already gone counts as success, so cleanup
+never requires knowing what is still blocked.
 
 ## Live Demo — Traffic Simulator
 
