@@ -12,7 +12,7 @@ from Handling.matcher import AHOCORASICK_AVAILABLE, PatternMatcher
 from Handling.metrics import PerformanceMetrics, ThresholdTracker
 from Handling.post_detection import log_event, block_ip
 from Handling import siem
-from scapy.all import sniff, IP, TCP, UDP, Raw
+from scapy.all import AsyncSniffer, IP, TCP, UDP, Raw
 
 if not AHOCORASICK_AVAILABLE:
     print("Warning: pyahocorasick not installed. Falling back to naive pattern matching.")
@@ -192,18 +192,48 @@ def _print_startup_banner() -> None:
     )
     if config.ALLOWED_IPS:
         log_event(f"Allowlisted IPs: {', '.join(sorted(config.ALLOWED_IPS))}", event_type="INFO")
-    print(
-        "\nMonitoring ports: 21 (FTP), 22 (SSH), 25 (SMTP), 80 (HTTP), "
-        "443 (HTTPS), 389 (LDAP), 636 (LDAP-SSL), 3306 (MySQL), 5432 (PostgreSQL)\n"
-    )
+    print(f"\nMonitoring ports: {_describe_ports(config.MONITORED_PORTS)}")
+    if config.EXTRA_PORTS:
+        for port, like, rule_count in config.EXTRA_PORTS:
+            print(f"  + {port} via IPS_EXTRA_PORTS, inheriting {rule_count} "
+                  f"signature(s) from port {like}")
+    print()
     print("Press Ctrl+C to stop...\n")
 
 
-def _print_shutdown_summary(stats: dict[str, Any]) -> None:
+_PORT_NAMES = {
+    21: "FTP", 22: "SSH", 25: "SMTP", 80: "HTTP", 389: "LDAP", 443: "HTTPS",
+    636: "LDAP-SSL", 3306: "MySQL", 5432: "PostgreSQL",
+}
+
+
+def _describe_ports(ports) -> str:
+    """Render the ports actually being captured.
+
+    This line used to be a hardcoded string listing nine ports. It was
+    printed whatever the rules said, so it was right only by coincidence and
+    would have gone on asserting those nine after any change to the
+    signatures or to IPS_EXTRA_PORTS -- a startup banner confidently
+    describing a configuration that no longer existed.
+    """
+    return ", ".join(
+        f"{p} ({_PORT_NAMES[p]})" if p in _PORT_NAMES else str(p) for p in ports
+    ) or "none"
+
+
+def _print_shutdown_summary(stats: dict[str, Any],
+                            captured: int | None = None) -> None:
     print("\n" + "=" * 60)
     print("IPS SHUTDOWN - PERFORMANCE SUMMARY")
     print("=" * 60)
     log_event(f"IPS stopped. Statistics: {stats}", event_type="INFO")
+    if captured is not None:
+        # scapy's own delivered-to-prn count. Separate from ours because
+        # `packets_processed` counts worker completions and queue-full drops,
+        # so the two diverging is itself the diagnosis: captured >> inspected
+        # means the pipeline is the bottleneck, captured == 0 means the
+        # capture never delivered anything.
+        print(f"Total Packets Captured: {captured}")
     print(f"Total Packets Processed: {stats['packets_processed']}")
     print(f"Avg Throughput: {stats['packets_per_second']} packets/sec")
     print(f"Avg Detection Time: {stats['avg_detection_time_ms']}ms")
@@ -245,6 +275,55 @@ def _preflight() -> str | None:
             f"Anything already blocked:  python tools/unblock.py --list"
         )
 
+    # An interface whose name says loopback but which cannot carry captured
+    # loopback traffic. Refusing beats binding to it and reporting silence:
+    # on Windows this is the single most likely way to get a clean-looking
+    # run with zero packets.
+    if (config.is_loopback_interface(config.INTERFACE)
+            and not config.is_capturable_loopback(config.INTERFACE)):
+        return (
+            f"Refusing to start.\n"
+            f"\n"
+            f"  Interface {config.INTERFACE!r} is a loopback adapter that "
+            f"cannot be\n"
+            f"  captured on. Npcap delivers loopback traffic via "
+            f"\\Device\\NPF_Loopback.\n"
+            f"\n"
+            f"Binding here would capture nothing and report a clean run.\n"
+            f"\n"
+            f"Find the right name:\n"
+            f"  python -c \"from scapy.all import conf; "
+            f"print(conf.loopback_name)\"\n"
+            f"then set IPS_INTERFACE to it, or unset IPS_INTERFACE to let "
+            f"the default resolve."
+        )
+
+    # Compile the filter before capture starts.
+    #
+    # Without this, libpcap only sees the expression inside the capture
+    # thread, where `setfilter` failing leaves `running` True and the reason
+    # in an attribute nothing read. Compiling here turns a rejected filter
+    # into a startup refusal naming the expression, which is the difference
+    # between a one-line error and an afternoon.
+    if config.BPF_FILTER:
+        try:
+            from scapy.arch.common import compile_filter
+            compile_filter(config.BPF_FILTER)
+        except ImportError:
+            pass  # no libpcap bindings here; the capture path will report it
+        except Exception as exc:
+            return (
+                f"Refusing to start.\n"
+                f"\n"
+                f"  The capture filter was rejected: {exc}\n"
+                f"\n"
+                f"  {config.BPF_FILTER}\n"
+                f"\n"
+                f"The filter is built from the ports every signature covers, "
+                f"plus\nanything in IPS_EXTRA_PORTS. Check IPS_EXTRA_PORTS for "
+                f"a malformed entry."
+            )
+
     names = config.available_interfaces()
     if names and config.INTERFACE not in names:
         listing = "\n".join(f"    {n}" for n in names)
@@ -278,22 +357,269 @@ def start_sniffing() -> None:
         t.start()
         workers.append(t)
 
+    started = time.monotonic()
+    interrupted = False
+
+    # AsyncSniffer, not sniff().
+    #
+    # sniff() blocks inside libpcap's native read loop, and CPython can only
+    # run the SIGINT handler between bytecodes -- so on a quiet interface
+    # Ctrl+C was queued and not delivered until a packet happened to arrive
+    # and return the call. On idle loopback that is never, and the only way
+    # out was killing the window. AsyncSniffer puts the capture on its own
+    # thread and leaves the main thread in Python, where Ctrl+C lands
+    # immediately. It is also the only place a heartbeat can run: nothing in
+    # the old design executed between packets.
+    #
+    # `timeout` is deliberately NOT passed here: AsyncSniffer rejects the
+    # keyword outright ("'timeout' isn't supported with AsyncSniffer"), and
+    # it rejects it by presence, so even `timeout=None` raises. The wait loop
+    # enforces it instead, which is the better home for it anyway -- one
+    # place decides when the capture ends, rather than scapy and the loop
+    # each holding half the answer.
+    sniffer = AsyncSniffer(
+        iface=config.INTERFACE,
+        prn=packet_callback,
+        filter=config.BPF_FILTER or None,
+        store=config.PACKET_PROCESSING_CONFIG["store_packets"],
+    )
+    failure: BaseException | None = None
     try:
-        sniff(
-            iface=config.INTERFACE,
-            prn=packet_callback,
-            filter=config.BPF_FILTER or None,
-            store=config.PACKET_PROCESSING_CONFIG["store_packets"],
-            timeout=config.PACKET_PROCESSING_CONFIG["timeout"],
-        )
+        sniffer.start()
+        failure = _wait_for_capture(
+            sniffer, timeout=config.PACKET_PROCESSING_CONFIG["timeout"])
     except KeyboardInterrupt:
-        pass
+        interrupted = True
+        print()  # the ^C lands mid-line otherwise
+        log_event("Interrupt received, stopping capture", event_type="INFO")
     finally:
+        try:
+            sniffer.stop()
+        except Exception as exc:
+            # NOT discarded. On scapy >= 2.6 `stop()` joins the capture thread
+            # and re-raises whatever killed it, so this is frequently the only
+            # place the real reason is reachable. Swallowing it here is what
+            # turned "the filter was rejected" into sixty seconds of
+            # "nothing seen yet".
+            failure = failure or exc
         for _ in workers:
             _packet_queue.put(None)
         for t in workers:
             t.join(timeout=2)
-        _print_shutdown_summary(metrics.get_stats())
+        stats = metrics.get_stats()
+        _print_shutdown_summary(stats, captured=getattr(sniffer, "count", None))
+        if failure is not None:
+            _report_capture_failure(failure)
+        else:
+            _warn_if_capture_never_started(
+                stats,
+                elapsed=time.monotonic() - started,
+                interrupted=interrupted,
+                captured=getattr(sniffer, "count", None),
+            )
+    if failure is not None:
+        raise SystemExit(3)
+
+
+def capture_failure(sniffer) -> BaseException | None:
+    """Why the capture is not running, or None if it is.
+
+    `AsyncSniffer.running` does NOT mean what it looks like. scapy sets it as
+    the first statement of the capture thread's body -- before the interface
+    is resolved, before the pcap socket is opened, and before the BPF filter
+    is installed. If the thread then raises (unknown interface, a filter the
+    driver rejects, no permission), `running` stays True forever, because the
+    line that clears it sits after the `try` block the exception escaped.
+
+    The sole record is `self.exception`. Reading it is the difference between
+    a startup error and an hour of guessing: a capture that died in its first
+    millisecond is otherwise indistinguishable from a quiet network, and
+    every heartbeat we print asserts liveness we never verified.
+
+    Checked across scapy 2.4.5, 2.5.0, 2.6.1 and 2.7.0 -- `running = True`
+    is the first statement of `_run` in all of them, so this is not a
+    version-specific quirk to wait out.
+    """
+    exception = getattr(sniffer, "exception", None)
+    if exception is not None:
+        return exception
+
+    thread = getattr(sniffer, "thread", None)
+    if (thread is not None and not thread.is_alive()
+            and getattr(sniffer, "running", False)):
+        # Thread gone while the flag still claims otherwise, and with nothing
+        # in `.exception`. Rare, but reporting it beats looping forever on a
+        # flag whose subject no longer exists.
+        return RuntimeError(
+            "capture thread exited without reporting an error")
+    return None
+
+
+def _report_capture_failure(failure: BaseException) -> None:
+    """Print the reason capture never ran, with the next step for each kind."""
+    text = str(failure)
+    print(
+        f"\nCAPTURE FAILED -- no packets were ever inspected.\n"
+        f"\n"
+        f"  {type(failure).__name__}: {text}\n"
+        f"\n"
+        f"  Interface: {config.INTERFACE!r}\n"
+        f"  Filter:    {config.BPF_FILTER or '(none)'}\n",
+        file=sys.stderr,
+    )
+    lowered = text.casefold()
+    if "filter" in lowered:
+        print(
+            "The capture filter was rejected. Npcap's loopback device uses a\n"
+            "different link type to an Ethernet adapter and does not accept\n"
+            "every expression libpcap compiles. Confirm by capturing without\n"
+            "one:\n"
+            "  python -c \"from scapy.all import conf,sniff; "
+            "print(len(sniff(iface=conf.loopback_name, timeout=10)))\"",
+            file=sys.stderr,
+        )
+    elif "not found" in lowered or "no such" in lowered:
+        names = config.available_interfaces()
+        listing = "\n".join(f"    {n}" for n in names) or "    (none found)"
+        print(f"The interface does not exist. Available:\n{listing}\n"
+              f"Set one with IPS_INTERFACE.", file=sys.stderr)
+    elif "permission" in lowered or "denied" in lowered or "operation not" in lowered:
+        print("Permission denied opening the capture device. On Windows this\n"
+              "needs an elevated prompt unless Npcap was installed without\n"
+              "the Administrators-only restriction.", file=sys.stderr)
+
+
+def _wait_for_capture(sniffer, timeout: float | None = None) -> BaseException | None:
+    """Wait for the capture to end. Returns why it failed, or None.
+
+    Polls on a short tick rather than joining the thread: a bare join would
+    put the main thread back into a blocking call and reintroduce the exact
+    Ctrl+C problem AsyncSniffer is here to fix.
+
+    `timeout` is enforced here rather than by scapy, which refuses the
+    keyword on AsyncSniffer. None means run until interrupted.
+
+    The heartbeat exists because an IPS watching a quiet interface and an
+    IPS that is silently dead look identical -- which is how `timeout: 0`
+    went unnoticed. A line every interval, whether or not traffic arrived,
+    means the absence of output is itself information.
+    """
+    tick = 0.25
+    next_beat = time.monotonic() + config.HEARTBEAT_SECONDS if config.HEARTBEAT_SECONDS else None
+    deadline = time.monotonic() + timeout if timeout else None
+
+    # Checked before the first sleep as well as inside the loop: a filter the
+    # driver rejects fails within milliseconds of start(), and waiting a full
+    # tick to notice means a heartbeat may print "sniffing" first.
+    failure = capture_failure(sniffer)
+    if failure is not None:
+        return failure
+
+    while getattr(sniffer, "running", False):
+        time.sleep(tick)
+        failure = capture_failure(sniffer)
+        if failure is not None:
+            return failure
+        if deadline is not None and time.monotonic() >= deadline:
+            log_event(f"Capture timeout of {timeout}s reached", event_type="INFO")
+            return None
+        if next_beat is None:
+            continue
+        now = time.monotonic()
+        if now >= next_beat:
+            _print_heartbeat(sniffer)
+            # Advance from the deadline, not from now, so the interval does
+            # not drift later by one tick on every beat.
+            next_beat += config.HEARTBEAT_SECONDS
+            if next_beat < now:  # long stall; don't burst to catch up
+                next_beat = now + config.HEARTBEAT_SECONDS
+    return capture_failure(sniffer)
+
+
+def _print_heartbeat(sniffer=None) -> None:
+    """One line reporting the state of a capture that has been verified live.
+
+    Takes the sniffer so it can report scapy's own delivered-packet count
+    alongside ours. The previous version claimed to prove the thread was
+    alive while checking nothing of the sort -- see capture_failure().
+
+    Carries the packet count and rate as well as the word, because "still
+    running" and "still running and seeing nothing" are different situations
+    and the operator should not have to wait for the shutdown summary to
+    tell them apart.
+    """
+    stats = metrics.get_stats()
+    seen = stats.get("packets_processed", 0)
+    rate = stats.get("packets_per_second", 0)
+    queued = _packet_queue.qsize()
+    # scapy's own count of packets handed to prn. Reported beside ours
+    # because "the capture delivered nothing" and "the inspection pipeline
+    # ate everything" are different faults that our counter alone conflates.
+    captured = getattr(sniffer, "count", None) if sniffer is not None else None
+    detail = f"{seen:,} packets, {rate:g}/s"
+    if captured is not None and captured != seen:
+        detail = f"{captured:,} captured, {seen:,} inspected, {rate:g}/s"
+    if queued:
+        detail += f", {queued:,} queued"
+    # Only when nothing has arrived at all. `packets_processed` counts what
+    # the workers finished, so a backlog means packets are very much being
+    # seen -- saying otherwise next to a non-zero queue depth would be
+    # flatly self-contradicting, and would point at the capture when the
+    # real problem was downstream.
+    if not seen and not queued:
+        detail += " -- nothing seen yet"
+    log_event(f"sniffing -- {detail}", event_type="INFO")
+
+
+def _warn_if_capture_never_started(stats, *, elapsed: float, interrupted: bool,
+                                   captured: int | None = None) -> None:
+    """Say so when a capture ran and inspected nothing.
+
+    The predicate used to be "returned on its own inside two seconds", on the
+    reasoning that nothing legitimate makes a capture do that. With
+    AsyncSniffer that is simply false: a capture that dies in its first
+    millisecond leaves `running` True, so the wait loop spins until the
+    timeout or Ctrl+C -- both of which the old guard treated as proof of a
+    normal run. It was unreachable for exactly the failure it was written
+    for, and a 60-second run that saw nothing printed no warning at all.
+
+    The predicate is now about the outcome rather than the duration: a run
+    that ends having captured nothing, with a filter in force, is worth
+    flagging however long it lasted. Ctrl+C still suppresses it only when
+    something was actually seen, because "I stopped it after a minute of
+    silence" is the case that most needs the message.
+    """
+    if stats.get("packets_processed") or captured:
+        return
+    # A filter is the thing most likely to silently exclude everything. With
+    # no filter in force, zero packets on a genuinely idle interface is
+    # ordinary and warning about it would be noise.
+    if not config.BPF_FILTER and interrupted:
+        return
+
+    print(
+        f"\n"
+        f"WARNING: capture ran for {elapsed:.1f}s and inspected no packets.\n"
+        f"\n"
+        f"  Interface: {config.INTERFACE!r}\n"
+        f"  Timeout:   {config.PACKET_PROCESSING_CONFIG['timeout']!r} "
+        f"(None means run until stopped)\n"
+        f"\n"
+        f"  Filter:    {config.BPF_FILTER or '(none)'}\n"
+        f"\n"
+        f"Most likely one of:\n"
+        f"  - the capture filter excludes everything on this link type\n"
+        f"  - the interface cannot be captured on (wrong name, or Npcap "
+        f"lacks loopback support)\n"
+        f"  - the traffic never traverses this interface (a VM or container\n"
+        f"    may publish a port without the packets crossing host loopback)\n"
+        f"  - the process lacks privileges and the driver returned nothing\n"
+        f"\n"
+        f"Check capture independently:\n"
+        f"  python -c \"from scapy.all import conf,sniff; "
+        f"print(len(sniff(iface=conf.loopback_name, timeout=5)))\"",
+        file=sys.stderr,
+    )
 
 
 def _is_privileged() -> bool:

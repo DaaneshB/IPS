@@ -152,7 +152,7 @@ or `..\scripts\setup-venvs.ps1` for this and the other two projects together.
 
 | | |
 |---|---|
-| `ips-sniffer` | live capture (needs Administrator/root) |
+| `ips-sniffer` | live capture (usually needs Administrator/root — see below) |
 | `ips-simulate --rate 8` | synthetic traffic, no privileges |
 | `ips-unblock --list` | firewall rules this IPS installed |
 | `python -m dashboard.app` | the per-sensor dashboard |
@@ -204,7 +204,7 @@ Watch what it *would* have blocked for a while. Only then switch
 `IPS_INTERFACE` defaults to `lo`, which is not a Windows interface name:
 
 ```powershell
-python -c "from scapy.all import get_windows_if_list; [print(i['name']) for i in get_windows_if_list()]"
+python -c "from scapy.all import conf; conf.ifaces.show()"
 ```
 
 ### Undoing blocks

@@ -97,7 +97,7 @@ def test_sniffer_imports_without_soc_core():
         "import sys, types;"
         "sys.modules['scapy'] = types.ModuleType('scapy');"
         "m = types.ModuleType('scapy.all');"
-        "m.sniff = m.IP = m.TCP = m.UDP = m.Raw = object;"
+        "m.AsyncSniffer = m.sniff = m.IP = m.TCP = m.UDP = m.Raw = object;"
         "sys.modules['scapy.all'] = m;"
         "import Handling.sniffer as s;"
         "from Handling import siem;"

@@ -2,6 +2,23 @@
 import json
 import os
 
+# Npcap exposes loopback capture as a device name, not as a listed adapter.
+# Named once so the fallbacks and the preflight check cannot disagree.
+LOOPBACK_DEVICE = r"\Device\NPF_Loopback"
+
+#: The platform, as a patchable seam.
+#:
+#: Tests used to simulate Windows with `monkeypatch.setattr(os, "name", "nt")`,
+#: which patches the real module process-wide. Two things went wrong with
+#: that: `import scapy.all` dies with `ModuleNotFoundError: No module named
+#: 'nt'` (scapy imports a module named by `os.name`), which a blanket
+#: `except` swallowed so the tests silently exercised the wrong branch; and
+#: `pathlib` then resolves to `WindowsPath`, which crashed the test runner
+#: itself from inside pytest's own teardown. A module constant is patchable
+#: without either consequence.
+_PLATFORM = os.name
+
+
 def _default_interface():
     """A capture interface that exists on this machine.
 
@@ -20,53 +37,122 @@ def _default_interface():
     if override:
         return override
 
-    if os.name != "nt":
+    if _PLATFORM != "nt":
         return "lo"
+
+    # scapy's own loopback name first. On a current Npcap this is
+    # "\\Device\\NPF_Loopback", and it is the only name that actually
+    # captures.
+    #
+    # The previous order looked for "Npcap Loopback Adapter", then for any
+    # interface whose name contained "loopback". On this machine that second
+    # rule matched "Loopback Pseudo-Interface 1" -- a Windows pseudo-adapter
+    # that Npcap cannot capture on at all. The sniffer bound to it, captured
+    # nothing, and exited reporting a clean shutdown. The separate adapter
+    # those two literals name has not been how Npcap exposes loopback for
+    # several major versions; conf.loopback_name is the supported accessor
+    # and resolves correctly on every version that has one.
+    try:
+        from scapy.all import conf
+        name = getattr(conf, "loopback_name", None)
+        if name:
+            return name
+    except Exception:
+        pass  # fall through to enumeration
 
     try:
         from scapy.arch.windows import get_windows_if_list
     except Exception:
         # scapy absent or unimportable: hand back the conventional Npcap
-        # loopback name and let the sniffer report the real error.
-        return "Npcap Loopback Adapter"
+        # loopback device and let the sniffer report the real error.
+        return LOOPBACK_DEVICE
 
     try:
         interfaces = get_windows_if_list()
     except Exception:
-        return "Npcap Loopback Adapter"
+        return LOOPBACK_DEVICE
 
     names = [i.get("name", "") for i in interfaces]
     for wanted in ("Npcap Loopback Adapter", "Adapter for loopback traffic capture"):
         if wanted in names:
             return wanted
-    for name in names:
-        if "loopback" in name.lower():
-            return name
-    # No loopback adapter installed. Npcap offers it as an install-time
-    # option, so its absence is normal; fall back to the first interface
-    # that has an address and say so at startup.
+    # Deliberately NOT a substring match on "loopback" any more -- see above.
+    # No capturable loopback adapter: fall back to the first interface that
+    # has an address and say so at startup.
     for interface in interfaces:
         if interface.get("ips") and interface.get("name"):
             return interface["name"]
-    return names[0] if names else "Npcap Loopback Adapter"
+    return names[0] if names else LOOPBACK_DEVICE
 
 
 INTERFACE = _default_interface()
 
 
 def available_interfaces():
-    """Interface names on this machine, for error messages."""
+    """Capturable interface names on this machine, for error messages.
+
+    `get_windows_if_list()` lists adapters, and the loopback *device* is not
+    one of them -- so a list built from it alone omits the one name the
+    default resolves to. The preflight check compares INTERFACE against this
+    list and refuses to start on a miss, which would have turned a correct
+    default into "that interface does not exist". scapy's loopback name is
+    added explicitly for that reason.
+    """
     try:
-        if os.name == "nt":
+        if _PLATFORM == "nt":
             from scapy.arch.windows import get_windows_if_list
-            return [i.get("name", "") for i in get_windows_if_list() if i.get("name")]
+            names = [i.get("name", "") for i in get_windows_if_list() if i.get("name")]
+            try:
+                from scapy.all import conf
+                loopback = getattr(conf, "loopback_name", None) or LOOPBACK_DEVICE
+            except Exception:
+                loopback = LOOPBACK_DEVICE
+            if loopback not in names:
+                names.append(loopback)
+            return names
         from scapy.arch import get_if_list
         return list(get_if_list())
     except Exception:
         return []
 
 
+#: Names that contain "loopback" but cannot be captured on.
+#:
+#: `Loopback Pseudo-Interface 1` is Windows' own pseudo-adapter. Npcap does
+#: not capture on it -- loopback traffic arrives via `\Device\NPF_Loopback`.
+#: `Microsoft KM-TEST Loopback Adapter` is a virtual NIC that carries no
+#: 127.0.0.1 traffic at all; scapy falls back to that name when Npcap is
+#: absent, so trusting it means binding to an adapter that will never
+#: deliver anything.
+#:
+#: Both used to pass `is_loopback_interface`, which meant they were treated
+#: as safe for block mode and printed as "(loopback)" in the banner while
+#: capturing nothing.
+_UNCAPTURABLE_LOOPBACK_NAMES = (
+    "loopback pseudo-interface",
+    "km-test loopback",
+)
+
+
+def is_capturable_loopback(name):
+    """True only for a loopback interface packets actually arrive on."""
+    if not name:
+        return False
+    lowered = name.lower()
+    if any(bad in lowered for bad in _UNCAPTURABLE_LOOPBACK_NAMES):
+        return False
+    return name == "lo" or "loopback" in lowered
+
+
 def is_loopback_interface(name):
+    """Whether blocking on this interface is safe from self-lockout.
+
+    Deliberately broader than `is_capturable_loopback`: the question here is
+    "could a firewall rule from this capture cut the machine off", and the
+    answer for every loopback-ish name is no. A name that cannot capture is
+    a separate problem, reported separately -- conflating the two would mean
+    a wrong answer to one of the two questions whichever way it went.
+    """
     return bool(name) and (name == "lo" or "loopback" in name.lower())
 LOG_FILE = os.path.abspath(os.environ.get("IPS_LOG_FILE", "ips_events.log"))
 BLOCKED_IPS = set()
@@ -124,6 +210,14 @@ ALLOWED_IPS = _NEVER_BLOCK | {
     if entry.strip()
 }
 
+# Seconds between "still sniffing" heartbeat lines. 0 disables them.
+#
+# A sensor watching a quiet interface and a sensor that has silently died
+# produce identical output -- nothing. That is how `timeout: 0` survived for
+# so long: it printed a clean shutdown summary and no line in between ever
+# contradicted it. With a heartbeat, silence means something is wrong.
+HEARTBEAT_SECONDS = float(os.environ.get("IPS_HEARTBEAT_SECONDS", "10"))
+
 # Packet-inspection worker pool and bounded hand-off queue.
 NUM_WORKERS = int(os.environ.get("IPS_NUM_WORKERS", "2"))
 QUEUE_MAXSIZE = int(os.environ.get("IPS_QUEUE_MAXSIZE", "10000"))
@@ -131,7 +225,15 @@ QUEUE_MAXSIZE = int(os.environ.get("IPS_QUEUE_MAXSIZE", "10000"))
 # Performance configuration for packet inspection pipeline
 PACKET_PROCESSING_CONFIG = {
     "store_packets": False,  # Optimize memory by not storing packets
-    "timeout": 0,            # Continuous monitoring
+
+    # None, not 0. This said `"timeout": 0,  # Continuous monitoring` and the
+    # comment was the exact opposite of what the value does: scapy computes
+    # `stoptime = now + timeout` whenever timeout is not None, so 0 means
+    # "stop immediately". Live capture ran for about ten milliseconds,
+    # processed zero packets, and printed a tidy shutdown summary -- on every
+    # platform, every interface, for as long as this line has existed. Only
+    # None means run until stopped.
+    "timeout": None,
 }
 
 # Load signature-based detection rules from JSON file
@@ -183,10 +285,84 @@ def load_rules(rules_file=None):
             )
     return rules
 
+def parse_extra_ports(spec):
+    """Parse IPS_EXTRA_PORTS into [(port, behaves_like_port), ...].
+
+    Accepts `3000` or `3000:80`, comma-separated. A bare port means `:80`,
+    because HTTP on a non-standard port is overwhelmingly the case this
+    exists for.
+
+    Why an alias and not just a port list: widening the capture filter on its
+    own achieves nothing. `find_matches()` gates every rule on
+    `dst_port in rule["ports"]`, so packets arriving on an unknown port are
+    captured and then rejected by all 95 signatures -- more work, same zero
+    detections, and a filter that *looks* like it did something. The alias
+    says which existing port's signatures should also apply.
+    """
+    pairs = []
+    for entry in (spec or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        port_text, _, like_text = entry.partition(":")
+        like_text = like_text or "80"
+        try:
+            port, like = int(port_text), int(like_text)
+        except ValueError:
+            raise RuntimeError(
+                f"IPS refusing to start: IPS_EXTRA_PORTS entry {entry!r} is not "
+                f"a port or port:port pair (e.g. '3000' or '3000:80')"
+            ) from None
+        for value in (port, like):
+            if not 1 <= value <= 65535:
+                raise RuntimeError(
+                    f"IPS refusing to start: port {value} in IPS_EXTRA_PORTS "
+                    f"entry {entry!r} is outside 1-65535"
+                )
+        pairs.append((port, like))
+    return pairs
+
+
+def apply_extra_ports(rules, pairs):
+    """Extend `rules` in place so aliased ports inherit their model's rules.
+
+    Returns the ports actually added, for the startup banner. Raises when an
+    alias target matches no rule: silently adding a port that no signature
+    covers would reintroduce exactly the bug this works around, and the
+    operator would see capture happening and detections never firing.
+    """
+    added = []
+    for port, like in pairs:
+        matched = [rule for rule in rules if like in rule["ports"]]
+        if not matched:
+            covered = sorted({p for rule in rules for p in rule["ports"]})
+            raise RuntimeError(
+                f"IPS refusing to start: IPS_EXTRA_PORTS maps {port} to {like}, "
+                f"but no signature covers port {like}.\n"
+                f"Nothing would ever match on {port}.\n"
+                f"Ports with signatures: {', '.join(str(p) for p in covered)}"
+            )
+        for rule in matched:
+            if port not in rule["ports"]:
+                rule["ports"].append(port)
+        added.append((port, like, len(matched)))
+    return added
+
+
 RULES = load_rules()
 
-# Union of every port referenced by a signature. Capturing only this set with a
-# BPF filter keeps irrelevant traffic out of the Python inspection path.
+# Non-standard ports the lab targets listen on. Juice Shop is HTTP on 3000
+# and DVWA on 8080; neither is in any signature, so without this the IPS
+# captures nothing from either and reports a clean run.
+#   IPS_EXTRA_PORTS=3000          treat 3000 as HTTP
+#   IPS_EXTRA_PORTS=3000,8080     both
+#   IPS_EXTRA_PORTS=5433:5432     a Postgres on a non-default port
+EXTRA_PORTS = apply_extra_ports(RULES, parse_extra_ports(os.environ.get("IPS_EXTRA_PORTS")))
+
+# Union of every port referenced by a signature, aliases included. Capturing
+# only this set with a BPF filter keeps irrelevant traffic out of the Python
+# inspection path. Computed after the aliases are applied so the capture
+# filter and the matcher cannot disagree about which ports are live.
 MONITORED_PORTS = sorted({port for rule in RULES for port in rule["ports"]})
 
 

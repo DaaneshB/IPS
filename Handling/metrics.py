@@ -36,6 +36,22 @@ class PerformanceMetrics:
         self._window_packets: int = 0
         self._lock = threading.Lock()
 
+    def reset(self) -> None:
+        """Clear every counter.
+
+        Added for tests, which share a module-global instance: without it,
+        any assertion about "nothing seen yet" passed or failed depending on
+        test ordering. A test file worked around this with
+        `metrics.reset() if hasattr(metrics, "reset") else None`, which did
+        nothing at all, since no such method existed.
+        """
+        with self._lock:
+            self.packet_count = 0
+            self.detection_times.clear()
+            self.packets_per_second = 0
+            self._window_start = time.time()
+            self._window_packets = 0
+
     def record_packet(self, detection_time: float = 0) -> None:
         with self._lock:
             self.packet_count += 1
