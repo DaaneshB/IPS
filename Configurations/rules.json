@@ -100,7 +100,7 @@
     },
     {
         "name": "SQL Injection Attempt [9]",
-        "pattern": "sleep(",
+        "pattern": "or sleep(",
         "ports": [
             80,
             443,
@@ -111,6 +111,39 @@
     },
     {
         "name": "SQL Injection Attempt [10]",
+        "pattern": "and sleep(",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [11]",
+        "pattern": ";sleep(",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [12]",
+        "pattern": "||sleep(",
+        "ports": [
+            80,
+            443,
+            3306,
+            5432,
+            8080
+        ]
+    },
+    {
+        "name": "SQL Injection Attempt [13]",
         "pattern": "benchmark(",
         "ports": [
             80,
@@ -332,7 +365,7 @@
     },
     {
         "name": "AWS Credentials Exposure",
-        "pattern": "AKIA",
+        "pattern": "aws_access_key_id",
         "ports": [
             21,
             22,
@@ -344,7 +377,7 @@
     },
     {
         "name": "Credential or Secret Exposure [5]",
-        "pattern": ".aws/credentials",
+        "pattern": "aws_secret_access_key",
         "ports": [
             21,
             22,
@@ -356,7 +389,19 @@
     },
     {
         "name": "Credential or Secret Exposure [6]",
-        "pattern": "id_rsa",
+        "pattern": ".aws/credentials",
+        "ports": [
+            21,
+            22,
+            25,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "Credential or Secret Exposure [7]",
+        "pattern": ".ssh/id_rsa",
         "ports": [
             21,
             22,
@@ -379,7 +424,7 @@
         ]
     },
     {
-        "name": "Credential or Secret Exposure [8]",
+        "name": "Credential or Secret Exposure [9]",
         "pattern": "mongodb://",
         "ports": [
             21,
@@ -391,7 +436,7 @@
         ]
     },
     {
-        "name": "Credential or Secret Exposure [9]",
+        "name": "Credential or Secret Exposure [10]",
         "pattern": "postgres://",
         "ports": [
             21,
@@ -403,7 +448,7 @@
         ]
     },
     {
-        "name": "Credential or Secret Exposure [10]",
+        "name": "Credential or Secret Exposure [11]",
         "pattern": "Data Source=",
         "ports": [
             21,
@@ -415,7 +460,7 @@
         ]
     },
     {
-        "name": "Credential or Secret Exposure [11]",
+        "name": "Credential or Secret Exposure [12]",
         "pattern": ";password=",
         "ports": [
             21,
@@ -427,7 +472,7 @@
         ]
     },
     {
-        "name": "Credential or Secret Exposure [12]",
+        "name": "Credential or Secret Exposure [13]",
         "pattern": "&password=root",
         "ports": [
             21,
@@ -480,7 +525,7 @@
     },
     {
         "name": "Perl Command Injection",
-        "pattern": "system(",
+        "pattern": ";system(",
         "ports": [
             22,
             80,
@@ -490,7 +535,7 @@
     },
     {
         "name": "OS Command Injection Attempt [5]",
-        "pattern": ";cat ",
+        "pattern": "|system(",
         "ports": [
             22,
             80,
@@ -500,7 +545,7 @@
     },
     {
         "name": "OS Command Injection Attempt [6]",
-        "pattern": "&&whoami",
+        "pattern": "=system(",
         "ports": [
             22,
             80,
@@ -510,7 +555,7 @@
     },
     {
         "name": "OS Command Injection Attempt [7]",
-        "pattern": "|id",
+        "pattern": "`system(",
         "ports": [
             22,
             80,
@@ -520,7 +565,7 @@
     },
     {
         "name": "OS Command Injection Attempt [8]",
-        "pattern": ";id",
+        "pattern": ";cat ",
         "ports": [
             22,
             80,
@@ -530,7 +575,7 @@
     },
     {
         "name": "OS Command Injection Attempt [9]",
-        "pattern": "$(id)",
+        "pattern": "&&whoami",
         "ports": [
             22,
             80,
@@ -540,7 +585,7 @@
     },
     {
         "name": "OS Command Injection Attempt [10]",
-        "pattern": "/bin/sh -c",
+        "pattern": "|id",
         "ports": [
             22,
             80,
@@ -550,6 +595,36 @@
     },
     {
         "name": "OS Command Injection Attempt [11]",
+        "pattern": ";id",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [12]",
+        "pattern": "$(id)",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [13]",
+        "pattern": "/bin/sh -c",
+        "ports": [
+            22,
+            80,
+            443,
+            8080
+        ]
+    },
+    {
+        "name": "OS Command Injection Attempt [14]",
         "pattern": "powershell -enc",
         "ports": [
             22,
@@ -775,60 +850,6 @@
         ]
     },
     {
-        "name": "Local or Remote File Inclusion [5]",
-        "pattern": "page=http",
-        "ports": [
-            80,
-            443,
-            8080
-        ]
-    },
-    {
-        "name": "Local or Remote File Inclusion [6]",
-        "pattern": "file=http",
-        "ports": [
-            80,
-            443,
-            8080
-        ]
-    },
-    {
-        "name": "Local or Remote File Inclusion [7]",
-        "pattern": "include=http",
-        "ports": [
-            80,
-            443,
-            8080
-        ]
-    },
-    {
-        "name": "Local or Remote File Inclusion [8]",
-        "pattern": "template=http",
-        "ports": [
-            80,
-            443,
-            8080
-        ]
-    },
-    {
-        "name": "Local or Remote File Inclusion [9]",
-        "pattern": "path=http",
-        "ports": [
-            80,
-            443,
-            8080
-        ]
-    },
-    {
-        "name": "Local or Remote File Inclusion [10]",
-        "pattern": "doc=http",
-        "ports": [
-            80,
-            443,
-            8080
-        ]
-    },
-    {
         "name": "SSH Brute Force Indicator",
         "pattern": "SSH-2.0-libssh",
         "ports": [
@@ -840,7 +861,7 @@
     },
     {
         "name": "Brute Force Indicator [1]",
-        "pattern": "SSH-2.0-Go",
+        "pattern": "(Hydra)",
         "ports": [
             21,
             22,
@@ -850,7 +871,7 @@
     },
     {
         "name": "Brute Force Indicator [2]",
-        "pattern": "hydra",
+        "pattern": "THC-Hydra",
         "ports": [
             21,
             22,
@@ -913,7 +934,7 @@
     },
     {
         "name": "Network Service Discovery [3]",
-        "pattern": "masscan",
+        "pattern": "masscan/1.",
         "ports": [
             21,
             22,
