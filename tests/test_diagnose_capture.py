@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from tests.pcap import compile_filter
 from tools import diagnose_capture as diag
 
 
@@ -63,8 +64,28 @@ def test_the_real_filter_is_reported_as_compiling():
     """Regression: the first version called len() on a ctypes pointer, which
     raised, and the handler reported a perfectly good filter as rejected --
     the same false-cause failure this tool exists to prevent."""
-    pytest.importorskip("scapy.arch.common")
     import Configurations.config as config
-    from scapy.arch.common import compile_filter
     program = compile_filter(config.BPF_FILTER)
     assert program.bf_len > 0
+
+
+def test_a_missing_library_is_not_blamed_on_the_filter(capture, capsys, monkeypatch):
+    def no_libpcap(*args, **kwargs):
+        raise ImportError("libpcap is not available")
+    monkeypatch.setattr("scapy.arch.common.compile_filter", no_libpcap)
+    capture((0, 0, "RuntimeError: no library"), (0, 0, "RuntimeError: no library"))
+    assert diag.main(["--port", "3000"]) == 2
+    out = capsys.readouterr().out
+    assert "not checked -- libpcap is not available" in out
+    assert "IPS_EXTRA_PORTS" not in out
+    assert "could not start" in out
+
+
+def test_a_rejected_filter_is_blamed(capsys, monkeypatch):
+    def rejected(*args, **kwargs):
+        raise ValueError("syntax error")
+    monkeypatch.setattr("scapy.arch.common.compile_filter", rejected)
+    assert diag.main(["--port", "3000"]) == 2
+    out = capsys.readouterr().out
+    assert "NO -- ValueError: syntax error" in out
+    assert "IPS_EXTRA_PORTS" in out

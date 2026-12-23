@@ -12,9 +12,12 @@ import pytest
 
 import Configurations.config as config
 from Handling import sniffer
+from tests.pcap import compile_filter
 
 
-def test_a_healthy_configuration_starts():
+def test_a_healthy_configuration_starts(monkeypatch):
+    monkeypatch.setattr(config, "INTERFACE", "lo")
+    monkeypatch.setattr(config, "available_interfaces", lambda: ["lo", "eth0"])
     assert sniffer._preflight() is None
 
 
@@ -49,7 +52,7 @@ def test_a_filter_libpcap_rejects_is_refused_at_startup(monkeypatch):
     thread, where `setfilter` failing leaves `running` True and the reason
     in an attribute nothing reads.
     """
-    pytest.importorskip("scapy.arch.common")
+    compile_filter("tcp")  # skips without libpcap
     monkeypatch.setattr(config, "BPF_FILTER", "port notanumber")
     problem = sniffer._preflight()
     assert problem is not None
@@ -61,7 +64,7 @@ def test_the_real_filter_passes_the_startup_check():
     """Guards against the check above being so strict it refuses to start on
     a correct configuration -- a validation that rejects valid input is a
     worse bug than the one it prevents."""
-    pytest.importorskip("scapy.arch.common")
+    compile_filter("tcp")  # skips without libpcap
     assert sniffer._preflight() is None
 
 

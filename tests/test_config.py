@@ -6,6 +6,7 @@ import types
 import pytest
 
 import Configurations.config as config
+from tests.pcap import compile_filter
 
 
 def test_default_rules_load_and_are_nonempty():
@@ -475,18 +476,10 @@ def test_the_capture_filter_compiles(linktype):
     rejection happens inside the capture thread where nothing reads it --
     so it surfaced as zero packets and no error.
     """
-    try:
-        from scapy.arch.common import compile_filter
-    except ImportError:
-        pytest.skip("no libpcap bindings available")
     compile_filter(config.BPF_FILTER, linktype=linktype)
 
 
 def test_a_filter_with_extra_ports_still_compiles(monkeypatch):
-    try:
-        from scapy.arch.common import compile_filter
-    except ImportError:
-        pytest.skip("no libpcap bindings available")
     rules = [{"name": "x", "pattern": "y", "ports": [80]}]
     config.apply_extra_ports(rules, config.parse_extra_ports("3000,8080"))
     ports = sorted({p for r in rules for p in r["ports"]})
@@ -496,12 +489,9 @@ def test_a_filter_with_extra_ports_still_compiles(monkeypatch):
 def test_the_compile_check_actually_detects_a_bad_filter():
     """A validation test that cannot fail is worse than none -- it reports
     coverage it does not have. This proves the harness detects rejection."""
-    try:
-        from scapy.arch.common import compile_filter
-    except ImportError:
-        pytest.skip("no libpcap bindings available")
-    with pytest.raises(Exception):
-        compile_filter("port notanumber", linktype=1)
+    compile_filter("tcp")  # skips without libpcap, outside the block below
+    with pytest.raises(Exception, match="notanumber|unknown port"):
+        compile_filter("port notanumber")
 
 
 def test_a_cidr_allowlist_entry_covers_its_network(reload_config):

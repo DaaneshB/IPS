@@ -117,6 +117,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from scapy.arch.common import compile_filter
         program = compile_filter(config.BPF_FILTER)
+    except ImportError as exc:
+        # Not the filter's fault: there is no libpcap/Npcap to compile it.
+        # The capture below fails for the same reason and gives the verdict.
+        program = None
+        _say("compiles", f"not checked -- {exc}")
     except Exception as exc:
         _say("compiles", f"NO -- {type(exc).__name__}: {exc}")
         print("\n  The filter does not compile. Nothing below will work. "
@@ -127,10 +132,11 @@ def main(argv: list[str] | None = None) -> int:
     # reported as "the filter does not compile", sending the reader after a
     # filter bug that does not exist. Counted outside the compile guard so
     # a formatting mistake here can never be mistaken for a rejection.
-    try:
-        _say("compiles", f"yes ({program.bf_len} instructions)")
-    except Exception:
-        _say("compiles", "yes")
+    if program is not None:
+        try:
+            _say("compiles", f"yes ({program.bf_len} instructions)")
+        except Exception:
+            _say("compiles", "yes")
 
     print(f"\n3. Unfiltered capture on {config.INTERFACE!r} "
           f"({CAPTURE_SECONDS:.0f}s, self-generated traffic to port {args.port})")
