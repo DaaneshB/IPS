@@ -8,9 +8,12 @@ use ips_core::blocker::{Blocker, Core};
 use ips_core::capture::{self, default_interface, is_loopback};
 use ips_core::config::Config;
 use ips_core::firewall::{Backend, SystemRunner};
-use ips_core::logger::Logger;
+use ips_core::health::{self, Health};
+use ips_core::logger::{Fields, Logger};
 use ips_core::sensor::Sensor;
-use ips_core::siem::Siem;
+use ips_core::siem::{self, Siem};
+use ips_core::stats::Snapshot;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -75,6 +78,130 @@ fn refuse_uncapped_iptables(interface: &str) -> String {
     )
 }
 
+/// `println!` panics when nobody reads stdout any more, and would take the
+/// shutdown, with its last counts, down with it.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
+/// The same for `eprintln!`, which would change the exit code to 101.
+macro_rules! complain {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
+/// How often lost packets are reported, when there are any.
+const LOSS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Give up what the sensor does not need, once the capture is open and
+/// before any thread exists. Returns the line for the log.
+#[cfg(target_os = "linux")]
+fn lock_down(cap: &capture::Opened, block: bool) -> std::io::Result<&'static str> {
+    use ips_core::caps::{drop_caps, CAP_NET_ADMIN, CAP_NET_RAW};
+    // The firewall tools need NET_ADMIN, and iptables-legacy NET_RAW as well.
+    if !block {
+        drop_caps(&[CAP_NET_RAW, CAP_NET_ADMIN])?;
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        use std::os::fd::AsRawFd;
+        ips_core::lockdown::receive_only(cap.cap.as_raw_fd(), block)?;
+        Ok(if block {
+            "Capture socket is receive-only; network capabilities are kept for the firewall tools"
+        } else {
+            "Capture socket is receive-only and network capabilities are dropped"
+        })
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = cap;
+        Ok("The capture socket can still send: ipsd has no receive-only filter for this CPU")
+    }
+}
+
+/// One line when packets went by without being inspected. The SIEM counts
+/// these as the sensor dropping packets, so the first words are fixed.
+fn warn_lost(logger: &Logger, last: &mut Snapshot, st: Snapshot) {
+    let lost = st.lost().saturating_sub(last.lost());
+    if lost > 0 {
+        let msg = format!(
+            "NOT INSPECTED: {lost} packet(s) (since the start: kernel {}, queue {}, panics {})",
+            st.kernel_dropped, st.queue_dropped, st.panics
+        );
+        logger.event("WARNING", &msg, Fields::default());
+    }
+    *last = st;
+}
+
+/// The once-a-minute report, and what it last said.
+struct Reporter {
+    file: PathBuf,
+    mode: String,
+    interface: String,
+    rules: usize,
+    rules_hash: String,
+    started: Instant,
+    last: Snapshot,
+    last_log_lost: u64,
+    last_untold: u64,
+    save_failed: bool,
+}
+
+impl Reporter {
+    fn report(&mut self, sensor: &Sensor, packets: Snapshot, stopped: bool) {
+        let log_lost = sensor.logger.lost.load(Ordering::Relaxed);
+        let (written, lines, folded, untold) = {
+            let g = sensor.gate.lock().unwrap_or_else(|e| e.into_inner());
+            (g.written, g.repeat_lines, g.folded, g.untold)
+        };
+        let h = Health {
+            time_ms: chrono::Local::now().timestamp_millis(),
+            uptime_s: self.started.elapsed().as_secs(),
+            mode: self.mode.clone(),
+            interface: self.interface.clone(),
+            rules: self.rules,
+            rules_hash: self.rules_hash.clone(),
+            packets,
+            lost_now: packets.lost().saturating_sub(self.last.lost()),
+            alerts_written: written,
+            alert_repeat_lines: lines,
+            alerts_folded: folded,
+            alerts_untold: untold,
+            alerts_untold_now: untold.saturating_sub(self.last_untold),
+            log_lines_lost: log_lost,
+            log_lines_lost_now: log_lost.saturating_sub(self.last_log_lost),
+            siem_dropped: sensor
+                .siem
+                .as_ref()
+                .map_or(0, |s| s.dropped.load(Ordering::Relaxed)),
+            blocked: sensor.blocker.as_ref().map_or(0, |b| b.core.blocked_now()),
+            stopped,
+        };
+        self.last = packets;
+        self.last_log_lost = log_lost;
+        self.last_untold = untold;
+        let level = if h.problems().is_empty() {
+            "INFO"
+        } else {
+            "WARNING"
+        };
+        sensor.logger.event(level, &h.message(), Fields::default());
+        if let Err(e) = h.save(&self.file) {
+            if !std::mem::replace(&mut self.save_failed, true) {
+                let why = format!("Cannot write {}: {e}", self.file.display());
+                sensor.logger.event("ERROR", &why, Fields::default());
+            }
+        } else {
+            self.save_failed = false;
+        }
+    }
+}
+
 pub fn run(args: &[String]) -> Result<ExitCode> {
     let flags = parse_flags(args, &["--rules", "--seconds"], &[])?;
     let seconds: Option<f64> = match flags.get("--seconds") {
@@ -92,11 +219,11 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
 
     // Checked before the banner, so a refusal is the only thing printed.
     if cfg.mode == "block" && !is_loopback(&interface) && !cfg.confirm_block {
-        eprintln!("{}", refuse_block_on_live(&interface));
+        complain!("{}", refuse_block_on_live(&interface));
         return Ok(ExitCode::from(2));
     }
     if cfg.mode == "block" && !is_loopback(&interface) && !cfg.operator_allowlist {
-        eprintln!("{}", refuse_block_without_allowlist(&interface));
+        complain!("{}", refuse_block_without_allowlist(&interface));
         return Ok(ExitCode::from(2));
     }
     if cfg.mode == "block"
@@ -104,13 +231,13 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         && cfg.firewall == "iptables"
         && !is_loopback(&interface)
     {
-        eprintln!("{}", refuse_uncapped_iptables(&interface));
+        complain!("{}", refuse_uncapped_iptables(&interface));
         return Ok(ExitCode::from(2));
     }
     let names = capture::interfaces();
     if !names.is_empty() && !names.contains(&interface) {
         let listing: Vec<String> = names.iter().map(|n| format!("    {n}")).collect();
-        eprintln!(
+        complain!(
             "Refusing to start.\n\n  Interface {interface:?} does not exist on this machine.\n\n\
              Available:\n{}\n\nSet one with IPS_INTERFACE. On Windows, loopback capture needs the\n\
              Npcap loopback adapter, which is an option in the Npcap installer.",
@@ -118,10 +245,24 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         );
         return Ok(ExitCode::from(2));
     }
-    let (cap, link) = match capture::open(&interface, &cfg.bpf_filter) {
+    #[cfg(target_os = "linux")]
+    if cfg.mode == "block" && !ips_core::caps::has(ips_core::caps::CAP_NET_ADMIN) {
+        complain!(
+            "Refusing to start.\n\n  Mode 'block' without the right to change the firewall (CAP_NET_ADMIN).\n\n\
+             Every block would fail. Run as root, or add CAP_NET_ADMIN to\n\
+             AmbientCapabilities= and CapabilityBoundingSet= in ipsd.service."
+        );
+        return Ok(ExitCode::from(2));
+    }
+    // Before the lockdown, which may stop DNS from working.
+    let siem_addrs = siem::resolve(cfg.siem_emit, &cfg.siem_host, &cfg.siem_port);
+    let unresolved = cfg.siem_emit && siem_addrs.is_empty();
+    let siem_host = cfg.siem_host.clone();
+    let sensor_blocks = cfg.mode == "block";
+    let opened = match capture::open(&interface, &cfg.bpf_filter) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
+            complain!(
                 "Refusing to start.\n\n  Could not capture on {interface:?}: {e}\n\n  Filter: {}\n\n\
                  Capturing needs root or CAP_NET_RAW on Linux (see deploy/ipsd.service), and an\n\
                  elevated prompt on Windows unless Npcap was installed without the\n\
@@ -131,6 +272,21 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     };
+
+    #[cfg(target_os = "linux")]
+    let locked = match lock_down(&opened, cfg.mode == "block") {
+        Ok(line) => line,
+        Err(e) => {
+            complain!(
+                "Refusing to start.\n\n  Could not make the capture socket receive-only: {e}\n\n\
+                 Without that, someone who takes over this process can send forged packets\n\
+                 from this machine. It needs a kernel with seccomp filters."
+            );
+            return Ok(ExitCode::from(2));
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let locked = "The capture handle can still send: receive-only is available on Linux";
 
     let logger = Arc::new(Logger::new(Some(cfg.log_file.clone()), true));
     let backend = Backend::from_config(&cfg.firewall);
@@ -144,12 +300,18 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             logger.clone(),
         ))
     });
-    let siem = Siem::start(cfg.siem_emit, &cfg.siem_host, &cfg.siem_port);
+    let siem = Siem::start(
+        cfg.siem_emit,
+        &cfg.siem_host,
+        &cfg.siem_port,
+        siem_addrs,
+        logger.clone(),
+    );
     let workers = cfg.num_workers as usize;
     let queue_max = cfg.queue_maxsize as usize;
     let heartbeat = cfg.heartbeat_seconds;
 
-    println!(
+    say!(
         "\n{}\nSIGNATURE-BASED INTRUSION PREVENTION SYSTEM (IPS) -- ipsd\n{}",
         "=".repeat(60),
         "=".repeat(60)
@@ -169,6 +331,21 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         logger
             .info("Response: ALERT only -- detections are logged, no firewall rules are installed");
     }
+    logger.info(locked);
+    if unresolved {
+        let then = if sensor_blocks {
+            "it is tried again for every connection"
+        } else {
+            "in alert mode that works only at startup, so nothing is sent until ipsd is restarted; \
+             an address instead of a name avoids this"
+        };
+        let msg = format!("Cannot look up the SIEM host {siem_host}: {then}");
+        logger.event("WARNING", &msg, Fields::default());
+    }
+    if let Some(why) = &opened.narrow {
+        let msg = format!("Limited capture on this link: {why}");
+        logger.event("WARNING", &msg, Fields::default());
+    }
     logger.info(&format!("Loaded {} attack signatures", cfg.rules.len()));
     logger.info(&format!(
         "Mode: {} | Threshold: {} hits in {}s | Workers: {workers}",
@@ -178,17 +355,30 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         "Allowlisted networks: {}",
         cfg.allowed_nets.join(", ")
     ));
-    println!(
+    say!(
         "\nMonitoring ports: {}",
         describe_ports(&cfg.monitored_ports)
     );
     for (port, like, n) in &cfg.extra_ports {
-        println!("  + {port} via IPS_EXTRA_PORTS, inheriting {n} signature(s) from port {like}");
+        say!("  + {port} via IPS_EXTRA_PORTS, inheriting {n} signature(s) from port {like}");
     }
-    println!("\nPress Ctrl+C to stop...\n");
+    say!("\nPress Ctrl+C to stop...\n");
 
+    let started = Instant::now();
+    let mut reporter = Reporter {
+        file: health::file_for(&cfg.log_file),
+        mode: cfg.mode.clone(),
+        interface: interface.clone(),
+        rules: cfg.rules.len(),
+        rules_hash: health::hash(&serde_json::to_vec(&cfg.rules)?),
+        started,
+        last: Snapshot::default(),
+        last_log_lost: 0,
+        last_untold: 0,
+        save_failed: false,
+    };
     let sensor = Arc::new(Sensor::new(cfg, blocker, siem, logger.clone())?);
-    let mut running = capture::start(cap, link, sensor.clone(), workers, queue_max);
+    let mut running = capture::start(opened.cap, opened.link, sensor.clone(), workers, queue_max);
     let stop = running.stop.clone();
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
@@ -199,10 +389,14 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         });
     }
 
-    let started = Instant::now();
+    reporter.report(&sensor, sensor.stats.snapshot(), false);
+    let mut next_health = started + health::EVERY;
+    let mut next_loss = started + LOSS_INTERVAL;
+    let mut next_flush = started;
     let deadline = seconds.map(|s| started + Duration::from_secs_f64(s));
     let mut next_beat = (heartbeat > 0.0).then(|| started + Duration::from_secs_f64(heartbeat));
     let mut failure = None;
+    let (mut last, mut last_beat) = (Snapshot::default(), 0);
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(f) = running.failure() {
@@ -216,26 +410,29 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             ));
             break;
         }
+        let now = Instant::now();
+        if now >= next_flush {
+            next_flush = now + Duration::from_secs(1);
+            sensor.flush_alerts(false);
+        }
+        if now >= next_loss {
+            next_loss = now + LOSS_INTERVAL;
+            warn_lost(&logger, &mut last, sensor.stats.snapshot());
+        }
+        if now >= next_health {
+            next_health = now + health::EVERY;
+            reporter.report(&sensor, sensor.stats.snapshot(), false);
+        }
         if let Some(beat) = next_beat {
-            let now = Instant::now();
             if now >= beat {
-                let st = sensor.metrics.stats();
-                let captured = running.counters.captured.load(Ordering::Relaxed);
-                let queued = running.queued.load(Ordering::Relaxed);
+                let st = sensor.stats.snapshot();
+                let rate = (st.captured - last_beat) as f64 / heartbeat;
+                last_beat = st.captured;
                 let mut detail = format!(
-                    "{} packets, {}/s",
-                    st.packets_processed, st.packets_per_second
+                    "{} captured, {} inspected, {rate:.0}/s",
+                    st.captured, st.inspected
                 );
-                if captured != st.packets_processed {
-                    detail = format!(
-                        "{captured} captured, {} inspected, {}/s",
-                        st.packets_processed, st.packets_per_second
-                    );
-                }
-                if queued > 0 {
-                    detail += &format!(", {queued} queued");
-                }
-                if st.packets_processed == 0 && queued == 0 {
+                if st.captured == 0 {
                     detail += " -- nothing seen yet";
                 }
                 logger.info(&format!("sniffing -- {detail}"));
@@ -248,11 +445,9 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         }
     }
     if interrupted.load(Ordering::SeqCst) {
-        println!();
+        say!();
         logger.info("Interrupt received, stopping capture");
     }
-    let captured = running.counters.captured.load(Ordering::Relaxed);
-    let dropped = running.counters.dropped.load(Ordering::Relaxed);
     let alive_failure = running.shutdown(Duration::from_secs(2));
     let failure = failure.or(alive_failure);
     if let Some(b) = &sensor.blocker {
@@ -262,28 +457,53 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         s.stop(Duration::from_secs(2));
     }
 
-    let st = sensor.metrics.stats();
-    println!(
+    sensor.flush_alerts(true);
+    let mut st = sensor.stats.snapshot();
+    // Nobody will look at what is still waiting.
+    st.queue_dropped += std::mem::take(&mut st.queued);
+    warn_lost(&logger, &mut last, st);
+    if let Some(f) = &failure {
+        logger.event(
+            "ERROR",
+            &format!("ipsd is stopping: {f}"),
+            Fields::default(),
+        );
+    }
+    reporter.report(&sensor, st, true);
+    say!(
         "\n{}\nIPS SHUTDOWN - PERFORMANCE SUMMARY\n{}",
         "=".repeat(60),
         "=".repeat(60)
     );
     logger.info(&format!(
         "IPS stopped. Statistics: {}",
-        serde_json::json!({"metrics": st, "threshold": sensor.threshold.stats(), "captured": captured, "dropped": dropped})
+        serde_json::json!({"packets": st, "threshold": sensor.threshold.stats()})
     ));
-    println!("Total Packets Captured: {captured}");
-    println!("Total Packets Processed: {}", st.packets_processed);
-    println!("Dropped At The Queue: {dropped}");
-    println!("Avg Detection Time: {}ms", st.avg_detection_time_ms);
-    println!("Worker Threads: {workers}\n{}\n", "=".repeat(60));
+    say!("Total Packets Captured: {}", st.captured);
+    say!("Total Packets Processed: {}", st.inspected);
+    say!(
+        "Without Payload / Other Protocol: {} / {}",
+        st.empty,
+        st.other
+    );
+    say!("Dropped At The Queue: {}", st.queue_dropped);
+    say!("Dropped By The Kernel: {}", st.kernel_dropped);
+    say!(
+        "Fragments / Unparsed / Panics: {} / {} / {}",
+        st.fragments,
+        st.unparsed,
+        st.panics
+    );
+    say!("Unaccounted For: {}", st.unaccounted());
+    say!("Avg Detection Time: {:.4}ms", st.avg_detection_time_ms);
+    say!("Worker Threads: {workers}\n{}\n", "=".repeat(60));
 
     if let Some(f) = failure {
-        eprintln!("\nCAPTURE FAILED -- {f}\n\n  Interface: {interface:?}");
+        complain!("\nCAPTURE FAILED -- {f}\n\n  Interface: {interface:?}");
         return Ok(ExitCode::from(3));
     }
-    if captured == 0 && !interrupted.load(Ordering::SeqCst) {
-        eprintln!(
+    if st.captured == 0 && !interrupted.load(Ordering::SeqCst) {
+        complain!(
             "\nWARNING: capture ran for {:.1}s and inspected no packets.\n  Interface: {interface:?}\n\
              Most likely the filter excludes everything on this link, the traffic never crosses\n\
              this interface, or the process lacks capture privileges.",

@@ -117,6 +117,13 @@ impl Core {
             .insert(ip.to_string(), until);
     }
 
+    /// Blocks this process installed that have not lapsed.
+    pub fn blocked_now(&self) -> usize {
+        let now = Instant::now();
+        let b = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        b.values().filter(|u| u.map_or(true, |t| t > now)).count()
+    }
+
     pub fn forget(&self, ip: &str) {
         self.blocked
             .lock()
@@ -313,6 +320,10 @@ impl Blocker {
             .name("ips-blocker".into())
             .spawn(move || {
                 for req in rx {
+                    #[cfg(feature = "fault")]
+                    if req.attack == "KILL-BLOCKER" {
+                        return;
+                    }
                     c.execute(&req);
                     p.fetch_sub(1, Ordering::SeqCst);
                 }
@@ -369,6 +380,15 @@ impl Blocker {
                 }
             }
         }
+    }
+
+    /// False once the blocker thread has died. After `stop` it is not asked.
+    pub fn alive(&self) -> bool {
+        self.thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
     }
 
     /// Wait for queued blocks, up to `timeout`. False if they did not finish.

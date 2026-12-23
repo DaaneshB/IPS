@@ -4,11 +4,14 @@
 #
 #   docker build -f ipsd/Dockerfile -t ipsd .
 #
-# Run it on the host's network, with the two capabilities it needs and no
-# others, alert-only until you have watched what it would block:
+# Run it on the host's network, alert-only until you have watched what it
+# would block. NET_ADMIN is only used in block mode, but the binary carries
+# both as file capabilities, so without either of them it does not start; in
+# alert mode ipsd drops both once its capture is open:
 #
 #   docker run -d --name ipsd --network host \
 #     --cap-drop ALL --cap-add NET_RAW --cap-add NET_ADMIN \
+#     --log-opt max-size=50m \
 #     -e IPS_INTERFACE=eth0 -e IPS_MODE=alert \
 #     -v ipsd-log:/var/log/ipsd ipsd
 #

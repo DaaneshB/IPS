@@ -13,14 +13,23 @@
 //! The Python sensor stays the reference until the Rust one produces the
 //! same events on the same traffic (`ips-eval`, `tests/test_rust_parity.py`).
 
+pub mod alertgate;
 pub mod blocker;
 #[cfg(all(feature = "live", target_os = "linux"))]
 pub mod caps;
 #[cfg(feature = "live")]
 pub mod capture;
 pub mod config;
+pub mod decide;
 pub mod events;
 pub mod firewall;
+pub mod health;
+#[cfg(all(
+    feature = "live",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod lockdown;
 pub mod logger;
 pub mod matcher;
 pub mod normalize;
@@ -29,4 +38,5 @@ pub mod pyfmt;
 pub mod rules;
 pub mod sensor;
 pub mod siem;
+pub mod stats;
 pub mod threshold;

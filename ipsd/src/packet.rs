@@ -12,9 +12,10 @@
 //!
 //! KNOWN LIMITATION: an IP fragment carries no transport header that can be
 //! trusted, so a fragmented packet is skipped (both sensors match one packet
-//! at a time and neither reassembles; see plan phase 11).
+//! at a time and neither reassembles). Later fragments are counted.
 
-use etherparse::{NetSlice, SlicedPacket, TransportSlice};
+use etherparse::{IpNumber, Ipv6ExtensionSlice, LaxNetSlice, LaxSlicedPacket, TcpSlice, UdpSlice};
+use std::net::IpAddr;
 
 use crate::normalize::decode_ignore;
 
@@ -54,47 +55,124 @@ impl Link {
     }
 }
 
-pub fn extract(frame: &[u8], link: Link) -> Option<Extracted> {
-    let sliced = match link {
-        Link::Ethernet => SlicedPacket::from_ethernet(frame),
-        Link::RawIp => SlicedPacket::from_ip(frame),
-        // The family word's byte order is the capturing host's; IP's own
-        // version nibble is what etherparse reads, so it is skipped unread.
-        Link::Null => SlicedPacket::from_ip(frame.get(4..)?),
-        Link::LinuxSll => SlicedPacket::from_ip(frame.get(16..)?),
+/// Why a frame was not inspected. Each one is counted (`stats::Stats`):
+/// a sensor that skips traffic must say how much and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+    /// A header that does not parse, or a truncated one.
+    Unparsed,
+    /// Well-formed, but neither TCP nor UDP (ICMPv6 behind an extension
+    /// header, say). The filter lets a few through; no rule covers them.
+    Other,
+    /// A later IP fragment: no transport header, no ports.
+    Fragment,
+    /// A bare ACK, SYN, FIN: nothing to inspect. Normal traffic.
+    Empty,
+}
+
+/// One frame's fields, borrowed from the capture buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Packet<'a> {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub blockable: bool,
+    pub payload: &'a [u8],
+}
+
+impl Packet<'_> {
+    /// Direction-independent, so both halves of a flow reach one worker.
+    pub fn worker(&self, workers: usize) -> usize {
+        use std::hash::{Hash, Hasher};
+        let (a, b) = ((self.src, self.src_port), (self.dst, self.dst_port));
+        let mut h = std::hash::DefaultHasher::new();
+        (a.min(b), a.max(b)).hash(&mut h);
+        (h.finish() % workers as u64) as usize
     }
-    .ok()?;
+}
 
-    let src_ip = match sliced.net.as_ref()? {
-        NetSlice::Ipv4(v4) => v4.header().source_addr().to_string(),
-        NetSlice::Ipv6(v6) => v6.header().source_addr().to_string(),
+/// Lax on purpose: a length field that disagrees with the captured bytes
+/// (snapped or GRO-merged frame) still has a payload worth inspecting, and
+/// so does the first fragment. scapy, the reference, reads both.
+pub fn parse(frame: &[u8], link: Link) -> Result<Packet<'_>, Skip> {
+    let ip = |b| LaxSlicedPacket::from_ip(b).map_err(|_| Skip::Unparsed);
+    let sliced = match link {
+        Link::Ethernet => LaxSlicedPacket::from_ethernet(frame).map_err(|_| Skip::Unparsed)?,
+        Link::RawIp => ip(frame)?,
+        Link::Null => ip(frame.get(4..).ok_or(Skip::Unparsed)?)?,
+        Link::LinuxSll => ip(frame.get(16..).ok_or(Skip::Unparsed)?)?,
     };
-
-    let (src_port, dst_port, payload, blockable) = match sliced.transport.as_ref()? {
-        TransportSlice::Tcp(tcp) => (
-            tcp.source_port(),
-            tcp.destination_port(),
-            tcp.payload(),
-            tcp.ack() && !tcp.syn(),
+    let (src, dst, body, first): (IpAddr, IpAddr, _, bool) = match sliced.net.as_ref() {
+        Some(LaxNetSlice::Ipv4(v)) => (
+            v.header().source_addr().into(),
+            v.header().destination_addr().into(),
+            v.payload(),
+            v.header().fragments_offset().value() == 0,
         ),
-        TransportSlice::Udp(udp) => (
-            udp.source_port(),
-            udp.destination_port(),
-            udp.payload(),
-            false,
+        Some(LaxNetSlice::Ipv6(v)) => (
+            v.header().source_addr().into(),
+            v.header().destination_addr().into(),
+            v.payload(),
+            v.extensions().clone().into_iter().all(|e| match e {
+                // By hand: etherparse 0.16 reads the "more fragments" bit as
+                // part of the offset, which swaps first and later fragments.
+                Ipv6ExtensionSlice::Fragment(f) => f.slice()[2] == 0 && f.slice()[3] & 0xf8 == 0,
+                _ => true,
+            }),
         ),
-        _ => return None,
+        // ARP and the like.
+        None if sliced.stop_err.is_none() => return Err(Skip::Other),
+        None => return Err(Skip::Unparsed),
+    };
+    if !first {
+        return Err(Skip::Fragment);
+    }
+    let (src_port, dst_port, payload, blockable) = match body.ip_number {
+        IpNumber::TCP => {
+            let t = TcpSlice::from_slice(body.payload).map_err(|_| Skip::Unparsed)?;
+            (
+                t.source_port(),
+                t.destination_port(),
+                t.payload(),
+                t.ack() && !t.syn(),
+            )
+        }
+        IpNumber::UDP => {
+            let u = UdpSlice::from_slice_lax(body.payload).map_err(|_| Skip::Unparsed)?;
+            (u.source_port(), u.destination_port(), u.payload(), false)
+        }
+        _ if sliced.stop_err.is_some() => return Err(Skip::Unparsed),
+        _ => return Err(Skip::Other),
     };
     if payload.is_empty() {
-        return None;
+        return Err(Skip::Empty);
     }
-    Some(Extracted {
-        payload: decode_ignore(payload),
-        src_ip,
+    Ok(Packet {
+        src,
+        dst,
         src_port,
         dst_port,
         blockable,
+        payload,
     })
+}
+
+/// The owned form the queue carries (and the replay/parity tests use).
+pub fn extract(frame: &[u8], link: Link) -> Option<Extracted> {
+    parse(frame, link).ok().map(Extracted::from)
+}
+
+impl From<Packet<'_>> for Extracted {
+    fn from(p: Packet<'_>) -> Self {
+        Extracted {
+            payload: decode_ignore(p.payload),
+            src_ip: p.src.to_string(),
+            src_port: p.src_port,
+            dst_port: p.dst_port,
+            blockable: p.blockable,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +237,52 @@ mod tests {
         }
         assert_eq!(Link::from_linktype(0), Some(Link::Null));
         assert_eq!(Link::from_linktype(147), None);
+    }
+
+    #[test]
+    fn ipv6_fragments_first_and_later() {
+        let mut whole = Vec::new();
+        PacketBuilder::ipv6([1; 16], [2; 16], 64)
+            .udp(5000, 80)
+            .write(&mut whole, b"union select")
+            .unwrap();
+        // (offset in 8-byte units, more fragments follow)
+        for (offset, more, want) in [
+            (0u16, 1u16, None),
+            (1, 0, Some(Skip::Fragment)),
+            (4, 0, Some(Skip::Fragment)),
+            (4, 1, Some(Skip::Fragment)),
+            (0, 0, None),
+        ] {
+            let mut f = whole[..40].to_vec();
+            f[6] = 44;
+            f.extend([17, 0]);
+            f.extend((offset << 3 | more).to_be_bytes());
+            f.extend([0, 0, 0, 7]);
+            f.extend(&whole[40..]);
+            let n = (f.len() - 40) as u16;
+            f[4..6].copy_from_slice(&n.to_be_bytes());
+            assert_eq!(parse(&f, Link::RawIp).err(), want, "{offset} {more}");
+        }
+    }
+
+    #[test]
+    fn both_directions_share_a_worker_and_flows_spread_out() {
+        let p = |a: u16, b: u16, x: [u8; 4], y: [u8; 4]| Packet {
+            src: x.into(),
+            dst: y.into(),
+            src_port: a,
+            dst_port: b,
+            blockable: true,
+            payload: b"x",
+        };
+        let (c, s) = ([192, 0, 2, 9], [192, 0, 2, 1]);
+        assert_eq!(p(4000, 80, c, s).worker(4), p(80, 4000, s, c).worker(4));
+        let mut workers = [0; 4];
+        for port in 1000..2000 {
+            workers[p(port, 80, c, s).worker(4)] += 1;
+        }
+        assert!(workers.iter().all(|&n| n > 150), "{workers:?}");
     }
 
     #[test]

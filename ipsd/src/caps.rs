@@ -31,6 +31,48 @@ struct Data {
     inheritable: u32,
 }
 
+/// Whether this process may use `cap`.
+pub fn has(cap: u32) -> bool {
+    let mut header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    let mut data = [Data::default(); 2];
+    // SAFETY: as in `raise_ambient`.
+    let r = unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) };
+    r == 0 && data[0].effective & (1 << cap) != 0
+}
+
+/// Give up each of `caps` for good, on this thread and every one it starts
+/// later: call it before any thread exists. Dropping a permitted capability
+/// drops the ambient one too; the bounding set needs CAP_SETPCAP, which only
+/// root has, and without it `no_new_privs` (lockdown.rs) keeps an exec from
+/// bringing the capability back.
+pub fn drop_caps(caps: &[u32]) -> std::io::Result<()> {
+    let mut header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    let mut data = [Data::default(); 2];
+    // SAFETY: as in `raise_ambient`.
+    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for c in caps {
+        // SAFETY: plain integers; a refusal is expected without CAP_SETPCAP.
+        unsafe { libc::prctl(libc::PR_CAPBSET_DROP, *c as libc::c_ulong, 0, 0, 0) };
+        let keep = !(1u32 << c);
+        data[0].effective &= keep;
+        data[0].permitted &= keep;
+        data[0].inheritable &= keep;
+    }
+    // SAFETY: as above; bits are only removed.
+    if unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Raise each of `caps` that is permitted into inheritable and ambient.
 /// Returns the ones now ambient.
 pub fn raise_ambient(caps: &[u32]) -> Vec<u32> {

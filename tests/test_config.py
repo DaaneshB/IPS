@@ -59,6 +59,15 @@ def test_rule_empty_pattern_raises(tmp_path):
         config.load_rules(str(f))
 
 
+@pytest.mark.parametrize("action", ["Block", "drop", "", 1])
+def test_rule_with_unknown_action_raises(tmp_path, action):
+    """It used to mean alert: a typo in one word switched blocking off."""
+    f = tmp_path / "rules.json"
+    f.write_text(json.dumps([{"name": "x", "pattern": "y", "ports": [80], "action": action}]))
+    with pytest.raises(RuntimeError, match="action"):
+        config.load_rules(str(f))
+
+
 def test_monitored_ports_cover_every_rule_port():
     ports_in_rules = {p for rule in config.RULES for p in rule["ports"]}
     assert set(config.MONITORED_PORTS) == ports_in_rules

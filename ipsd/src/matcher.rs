@@ -10,7 +10,7 @@
 //! "../../etc/passwd" fires the traversal rule and swallows the credential
 //! rule -- the bug socd had and fixed the same way.
 
-use crate::normalize::{fold, normalize_payload};
+use crate::normalize::{decode_ignore, fold, normalize_payload};
 use crate::rules::Rule;
 use aho_corasick::{AhoCorasick, MatchKind};
 
@@ -38,6 +38,8 @@ impl Matcher {
         }
         let automaton = AhoCorasick::builder()
             .match_kind(MatchKind::Standard)
+            .ascii_case_insensitive(true)
+            .kind(Some(aho_corasick::AhoCorasickKind::DFA))
             .build(&patterns)?;
         Ok(Self {
             rules,
@@ -53,35 +55,92 @@ impl Matcher {
 
     /// Every matching rule for this payload on this port.
     pub fn find_all(&self, payload: &str, dst_port: u16) -> Vec<&Rule> {
-        let text = if self.decode {
-            normalize_payload(payload)
+        let mut sc = Scratch::default();
+        self.scan(payload.as_bytes(), dst_port, &mut sc);
+        sc.found.iter().map(|&(_, _, i)| &self.rules[i]).collect()
+    }
+
+    /// The hot path. `payload` is the bytes off the wire; `sc.found` holds
+    /// the matching rules, in the Python order, as (end, order, rule index).
+    /// ASCII, which is almost everything, is searched where it lies: the
+    /// automaton ignores ASCII case, so nothing is folded or copied. Any
+    /// non-ASCII byte takes the full decode + casefold path.
+    pub fn scan(&self, payload: &[u8], dst_port: u16, sc: &mut Scratch) {
+        sc.found.clear();
+        sc.seen.clear();
+        sc.seen.resize(self.rules.len(), false);
+        let escapes = self.decode && payload.iter().any(|b| matches!(b, b'%' | b'+'));
+        if payload.is_ascii() && !escapes {
+            self.collect(payload, dst_port, sc);
         } else {
-            payload.to_string()
-        };
-        let folded = fold(&text);
-        let mut hits: Vec<(usize, usize, usize)> = self
-            .automaton
-            .find_overlapping_iter(&folded)
-            .map(|m| {
-                (
-                    m.end(),
-                    usize::MAX - (m.end() - m.start()),
-                    self.owner[m.pattern().as_usize()],
-                )
-            })
-            .collect();
-        hits.sort_unstable();
-        let mut seen = vec![false; self.rules.len()];
-        let mut out = Vec::new();
-        for (_, _, rule_idx) in hits {
-            let rule = &self.rules[rule_idx];
-            if seen[rule_idx] || !rule.ports.contains(&dst_port) {
+            let mut text = std::mem::take(&mut sc.text);
+            text.clear();
+            let ascii = payload.is_ascii() && {
+                text.extend_from_slice(payload);
+                text.push(b'\n');
+                unquote_plus(payload, &mut text);
+                if text[payload.len() + 1..] == *payload {
+                    text.truncate(payload.len());
+                }
+                text.is_ascii()
+            };
+            if ascii {
+                self.collect(&text, dst_port, sc);
+            } else {
+                let raw = decode_ignore(payload);
+                let folded = fold(&if self.decode {
+                    normalize_payload(&raw)
+                } else {
+                    raw
+                });
+                self.collect(folded.as_bytes(), dst_port, sc);
+            }
+            sc.text = text;
+        }
+        sc.found.sort_unstable();
+    }
+
+    /// First occurrence per rule only, so a payload that repeats a pattern
+    /// ten thousand times costs no memory and nothing to sort.
+    fn collect(&self, hay: &[u8], dst_port: u16, sc: &mut Scratch) {
+        for m in self.automaton.find_overlapping_iter(hay) {
+            let i = self.owner[m.pattern().as_usize()];
+            if std::mem::replace(&mut sc.seen[i], true) || !self.rules[i].ports.contains(&dst_port)
+            {
                 continue;
             }
-            seen[rule_idx] = true;
-            out.push(rule);
+            sc.found.push((m.end(), usize::MAX - m.len(), i));
         }
-        out
+    }
+}
+
+/// Reused by one worker for every packet it inspects.
+#[derive(Default)]
+pub struct Scratch {
+    text: Vec<u8>,
+    seen: Vec<bool>,
+    pub found: Vec<(usize, usize, usize)>,
+}
+
+/// `urllib.parse.unquote_plus` on bytes; an invalid escape is left alone.
+fn unquote_plus(src: &[u8], out: &mut Vec<u8>) {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut i = 0;
+    while i < src.len() {
+        match (
+            src[i],
+            src.get(i + 1).copied().and_then(hex),
+            src.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(h << 4 | l);
+                i += 3;
+                continue;
+            }
+            (b'+', ..) => out.push(b' '),
+            (b, ..) => out.push(b),
+        }
+        i += 1;
     }
 }
 
@@ -144,5 +203,85 @@ mod tests {
         assert_eq!(m.find_all("q=1%20union%20select", 80).len(), 1);
         let raw = Matcher::new(vec![rule("sqli", "union select", &[80])], false).unwrap();
         assert!(raw.find_all("q=1%20union%20select", 80).is_empty());
+    }
+
+    /// `scan` against the plain way to do it, on random payloads made of
+    /// pieces that sit on every one of its paths.
+    #[test]
+    fn agrees_with_the_obvious_implementation() {
+        let patterns = [
+            "union select",
+            "../",
+            "/etc/",
+            "'--",
+            "%27",
+            "\u{df}x",
+            "\n",
+            "a+b",
+            "s",
+        ];
+        let rules: Vec<Rule> = patterns
+            .iter()
+            .enumerate()
+            .map(|(i, p)| rule(p, p, if i % 4 == 3 { &[81] } else { &[80, 81] }))
+            .collect();
+        let pieces: [&[u8]; 20] = [
+            b"UNION",
+            b" ",
+            b"+",
+            b"%20",
+            b"select",
+            b"..",
+            b"/",
+            b"%2f",
+            b"etc",
+            b"'",
+            b"--",
+            b"%27",
+            b"%25",
+            b"%",
+            b"\xff",
+            b"\xc3",
+            b"\x9f",
+            b"X",
+            b"\n",
+            b"\xc5\xbf",
+        ];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let mut hits = 0;
+        for decode in [true, false] {
+            let m = Matcher::new(rules.clone(), decode).unwrap();
+            let mut sc = Scratch::default();
+            for _ in 0..50_000 {
+                let mut payload = Vec::new();
+                for _ in 0..next(12) {
+                    payload.extend_from_slice(pieces[next(20)]);
+                }
+                let port = 80 + next(2) as u16;
+                let raw = decode_ignore(&payload);
+                let text = fold(&if decode { normalize_payload(&raw) } else { raw });
+                let mut want: Vec<(usize, usize, usize)> = rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.ports.contains(&port))
+                    .filter_map(|(i, r)| {
+                        let p = fold(&r.pattern);
+                        text.find(&p)
+                            .map(|at| (at + p.len(), usize::MAX - p.len(), i))
+                    })
+                    .collect();
+                want.sort_unstable();
+                m.scan(&payload, port, &mut sc);
+                assert_eq!(sc.found, want, "{payload:?} decode={decode}");
+                hits += want.len();
+            }
+        }
+        assert!(hits > 50_000, "{hits}");
     }
 }

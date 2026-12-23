@@ -4,7 +4,6 @@
         "pattern": "union select",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -18,7 +17,6 @@
         "pattern": "union all select",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -32,7 +30,6 @@
         "pattern": "union%20select",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -46,7 +43,6 @@
         "pattern": "' OR '1'='1",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -60,7 +56,6 @@
         "pattern": "' OR 1=1--",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -74,7 +69,6 @@
         "pattern": " or 1=1",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -88,12 +82,11 @@
         "pattern": "'--",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
         ],
-        "action": "block",
+        "action": "alert",
         "severity": "high",
         "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
@@ -102,7 +95,6 @@
         "pattern": "WAITFOR DELAY",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -116,7 +108,6 @@
         "pattern": "; DROP TABLE",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -130,7 +121,6 @@
         "pattern": "or sleep(",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -144,7 +134,6 @@
         "pattern": "and sleep(",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -158,7 +147,6 @@
         "pattern": ";sleep(",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -172,7 +160,6 @@
         "pattern": "||sleep(",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -186,7 +173,6 @@
         "pattern": "benchmark(",
         "ports": [
             80,
-            443,
             3306,
             5432,
             8080
@@ -200,7 +186,6 @@
         "pattern": "<script",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -212,7 +197,6 @@
         "pattern": "javascript:",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -224,7 +208,6 @@
         "pattern": "<svg onload=",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -236,7 +219,6 @@
         "pattern": "onerror=alert",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -248,7 +230,6 @@
         "pattern": "onerror=",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -260,7 +241,6 @@
         "pattern": "onload=",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -272,7 +252,6 @@
         "pattern": "<img src=x",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -284,7 +263,6 @@
         "pattern": "document.cookie",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -297,7 +275,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -310,7 +287,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -323,7 +299,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -336,7 +311,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -349,7 +323,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -362,7 +335,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -375,7 +347,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -388,7 +359,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -401,7 +371,6 @@
         "ports": [
             21,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -413,10 +382,8 @@
         "pattern": "/etc/passwd",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -428,10 +395,8 @@
         "pattern": "/etc/shadow",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -443,10 +408,8 @@
         "pattern": "-----BEGIN RSA PRIVATE KEY-----",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -458,10 +421,8 @@
         "pattern": "-----BEGIN OPENSSH PRIVATE KEY-----",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -473,10 +434,8 @@
         "pattern": "aws_access_key_id",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -488,10 +447,8 @@
         "pattern": "aws_secret_access_key",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -503,10 +460,8 @@
         "pattern": ".aws/credentials",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -518,10 +473,8 @@
         "pattern": ".ssh/id_rsa",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -533,10 +486,8 @@
         "pattern": "jdbc:",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -548,10 +499,8 @@
         "pattern": "mongodb://",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -563,10 +512,8 @@
         "pattern": "postgres://",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -578,10 +525,8 @@
         "pattern": "Data Source=",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -593,10 +538,8 @@
         "pattern": ";password=",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -608,10 +551,8 @@
         "pattern": "&password=root",
         "ports": [
             21,
-            22,
             25,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -622,9 +563,7 @@
         "name": "RCE (Bash Injection)",
         "pattern": "$(whoami)",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -635,9 +574,7 @@
         "name": "Command Injection (Linux)",
         "pattern": "; rm -rf /",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -648,9 +585,7 @@
         "name": "Command Injection (Windows)",
         "pattern": "cmd.exe /c",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -661,9 +596,7 @@
         "name": "Command Injection (Backtick)",
         "pattern": "`id`",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -674,9 +607,7 @@
         "name": "Perl Command Injection",
         "pattern": ";system(",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -687,9 +618,7 @@
         "name": "OS Command Injection Attempt [5]",
         "pattern": "|system(",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -700,9 +629,7 @@
         "name": "OS Command Injection Attempt [6]",
         "pattern": "=system(",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -713,9 +640,7 @@
         "name": "OS Command Injection Attempt [7]",
         "pattern": "`system(",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -726,9 +651,7 @@
         "name": "OS Command Injection Attempt [8]",
         "pattern": ";cat ",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -739,9 +662,7 @@
         "name": "OS Command Injection Attempt [9]",
         "pattern": "&&whoami",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -752,12 +673,10 @@
         "name": "OS Command Injection Attempt [10]",
         "pattern": "|id",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
-        "action": "block",
+        "action": "alert",
         "severity": "critical",
         "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
@@ -765,12 +684,10 @@
         "name": "OS Command Injection Attempt [11]",
         "pattern": ";id",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
-        "action": "block",
+        "action": "alert",
         "severity": "critical",
         "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
@@ -778,9 +695,7 @@
         "name": "OS Command Injection Attempt [12]",
         "pattern": "$(id)",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -791,9 +706,7 @@
         "name": "OS Command Injection Attempt [13]",
         "pattern": "/bin/sh -c",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -804,9 +717,7 @@
         "name": "OS Command Injection Attempt [14]",
         "pattern": "powershell -enc",
         "ports": [
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -818,7 +729,6 @@
         "pattern": "c99.php",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -830,7 +740,6 @@
         "pattern": "<?php system",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -842,7 +751,6 @@
         "pattern": "r57.php",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -854,7 +762,6 @@
         "pattern": "eval($_POST",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -866,7 +773,6 @@
         "pattern": "eval($_GET",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -878,7 +784,6 @@
         "pattern": "shell.jsp",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -890,7 +795,6 @@
         "pattern": "cmd.aspx",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -903,10 +807,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -918,10 +819,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -933,10 +831,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -948,10 +843,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -963,10 +855,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -978,10 +867,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -993,10 +879,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -1008,10 +891,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -1023,10 +903,7 @@
         "ports": [
             80,
             389,
-            443,
-            636,
-            8080,
-            8443
+            8080
         ],
         "action": "block",
         "severity": "critical",
@@ -1037,7 +914,6 @@
         "pattern": "php://filter",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1049,7 +925,6 @@
         "pattern": "php://input",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1061,7 +936,6 @@
         "pattern": "file://",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1073,7 +947,6 @@
         "pattern": "data://text/plain",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1085,7 +958,6 @@
         "pattern": "expect://",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1098,8 +970,7 @@
         "ports": [
             21,
             22,
-            80,
-            443
+            80
         ],
         "action": "block",
         "severity": "medium",
@@ -1110,9 +981,7 @@
         "pattern": "(Hydra)",
         "ports": [
             21,
-            22,
-            80,
-            443
+            80
         ],
         "action": "block",
         "severity": "medium",
@@ -1123,9 +992,7 @@
         "pattern": "THC-Hydra",
         "ports": [
             21,
-            22,
-            80,
-            443
+            80
         ],
         "action": "block",
         "severity": "medium",
@@ -1136,9 +1003,7 @@
         "pattern": "medusa/",
         "ports": [
             21,
-            22,
-            80,
-            443
+            80
         ],
         "action": "block",
         "severity": "medium",
@@ -1149,9 +1014,7 @@
         "pattern": "patator",
         "ports": [
             21,
-            22,
-            80,
-            443
+            80
         ],
         "action": "block",
         "severity": "medium",
@@ -1162,9 +1025,7 @@
         "pattern": "Nmap NSE",
         "ports": [
             21,
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1176,9 +1037,7 @@
         "pattern": "Nmap Scripting Engine",
         "ports": [
             21,
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1190,9 +1049,7 @@
         "pattern": "PORT 127,0,0,1",
         "ports": [
             21,
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1204,9 +1061,7 @@
         "pattern": "masscan/1.",
         "ports": [
             21,
-            22,
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1218,7 +1073,6 @@
         "pattern": "User-Agent: sqlmap",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1230,7 +1084,6 @@
         "pattern": "User-Agent: Nikto",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1242,7 +1095,6 @@
         "pattern": "User-Agent: Mozilla/5.0 (compatible; burp",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1254,7 +1106,6 @@
         "pattern": "sqlmap/",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1266,7 +1117,6 @@
         "pattern": "Nikto/",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1278,7 +1128,6 @@
         "pattern": "nuclei/",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "block",
@@ -1410,7 +1259,6 @@
         "pattern": "gobuster/3.",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "alert",
@@ -1422,7 +1270,6 @@
         "pattern": "Fuzz Faster U Fool",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "alert",
@@ -1434,7 +1281,6 @@
         "pattern": "zgrab/0.",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "alert",
@@ -1446,7 +1292,6 @@
         "pattern": "CensysInspect/1.",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "alert",
@@ -1458,7 +1303,6 @@
         "pattern": "l9explore/1.",
         "ports": [
             80,
-            443,
             8080
         ],
         "action": "alert",

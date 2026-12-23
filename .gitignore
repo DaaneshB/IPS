@@ -13,6 +13,7 @@ __pycache__/
 # the lock file pins what the parity tests were run against.
 /ipsd/target/
 *.log
+*.log.health*
 *.db
 *.db-journal
 

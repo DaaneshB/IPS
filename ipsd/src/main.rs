@@ -12,6 +12,10 @@
 //!       Show or remove the firewall rules this IPS installed (only those:
 //!       they carry the "IPS Block" comment or rule name).
 //!
+//!   ipsd status [--file FILE]
+//!       What the running sensor last reported. Exit code 0 working, 1 losing
+//!       packets or log lines, 2 stopped or silent for three minutes.
+//!
 //!   ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]
 //!       Run every packet of a capture through extraction and matching, as
 //!       the Python sensor would, and write what it found. Configuration is
@@ -30,6 +34,7 @@ use chrono::{Local, TimeZone};
 use ips_core::config::Config;
 use ips_core::events::{alert_line, siem_message, EvalEvent};
 use ips_core::firewall::{self, Backend, SystemRunner};
+use ips_core::health;
 use ips_core::matcher::Matcher;
 use ips_core::packet::{extract, Link};
 use pcap_file::pcap::PcapReader;
@@ -41,7 +46,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]\n       ipsd config --dump [--rules FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
+pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
 
 pub(crate) fn parse_flags(
     args: &[String],
@@ -220,6 +225,23 @@ fn replay(args: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The health file beside IPS_LOG_FILE. A login shell does not have the
+/// service's environment, so where the service writes is tried as well.
+fn status(args: &[String]) -> Result<ExitCode> {
+    let flags = parse_flags(args, &["--file"], &[])?;
+    let path = flags.get("--file").map(PathBuf::from).unwrap_or_else(|| {
+        let service = health::file_for("/var/log/ipsd/ips_events.log");
+        match env("IPS_LOG_FILE") {
+            Some(log) => health::file_for(&log),
+            None if service.exists() => service,
+            None => health::file_for("ips_events.log"),
+        }
+    });
+    let (text, code) = health::status(&path, Local::now().timestamp_millis());
+    println!("{text}");
+    Ok(ExitCode::from(code))
+}
+
 fn backend_from_env() -> Backend {
     Backend::from_config(
         &env("IPS_FIREWALL")
@@ -328,6 +350,7 @@ fn main() -> ExitCode {
         Some("replay") => replay(&args[1..]),
         Some("config") => config_dump(&args[1..]),
         Some("run") => run(&args[1..]),
+        Some("status") => status(&args[1..]),
         Some("list") => list(),
         Some("unblock") => unblock(&args[1..]),
         Some("--version") => {
@@ -351,7 +374,8 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("ipsd: {e:#}");
+            // Not eprintln!: without a reader it panics, and exits with 101.
+            let _ = writeln!(std::io::stderr(), "ipsd: {e:#}");
             ExitCode::from(1)
         }
     }

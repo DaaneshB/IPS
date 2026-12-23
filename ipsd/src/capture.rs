@@ -1,20 +1,24 @@
 //! Live capture (feature `live`): libpcap on Linux, Npcap on Windows.
 //!
 //! The thread model is the Python sensor's: one capture thread extracts the
-//! fields and hands them to a bounded queue; IPS_NUM_WORKERS threads match
-//! and respond; when the queue is full the packet is dropped and counted,
-//! reported at most once every DROP_INTERVAL. The main thread prints a
-//! heartbeat and is where Ctrl+C lands.
+//! fields and hands them to bounded queues; IPS_NUM_WORKERS threads match
+//! and respond; when a queue is full the packet is dropped and counted. The
+//! main thread reports the counters, checks that every thread is alive
+//! ([`Running::failure`]) and is where Ctrl+C lands.
 
-use crate::packet::{extract, Extracted, Link};
+use crate::matcher::Scratch;
+use crate::packet::{parse, Link, Packet};
 use crate::sensor::Sensor;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::stats::{add, Stats};
+use std::mem::ManuallyDrop;
+use std::net::IpAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const DROP_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a read waits before checking the stop flag.
 ///
 /// On Linux the read timeout alone does not do this: with immediate mode on
@@ -50,88 +54,151 @@ pub fn is_loopback(name: &str) -> bool {
     !name.is_empty() && (name == "lo" || name.to_lowercase().contains("loopback"))
 }
 
-#[derive(Default)]
-pub struct Counters {
-    pub captured: AtomicU64,
-    pub dropped: AtomicU64,
-    drops_since_report: AtomicU64,
-    last_report: Mutex<Option<Instant>>,
+/// Payload bytes waiting across all queues. The packet count alone bounds
+/// nothing: 10,000 GRO-merged frames are 600 MB on a 1 GB VPS.
+pub const QUEUE_BYTES: usize = 32 << 20;
+
+/// A packet on its way to its worker.
+struct Job {
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    blockable: bool,
+    payload: Box<[u8]>,
+}
+
+impl Job {
+    fn packet(&self) -> Packet<'_> {
+        Packet {
+            src: self.src,
+            dst: self.dst,
+            src_port: self.src_port,
+            dst_port: self.dst_port,
+            blockable: self.blockable,
+            payload: &self.payload,
+        }
+    }
 }
 
 pub struct Running {
-    pub counters: Arc<Counters>,
     pub stop: Arc<AtomicBool>,
     capture: Option<JoinHandle<Result<(), String>>>,
     workers: Vec<JoinHandle<()>>,
-    pub queued: Arc<AtomicU64>,
+    sensor: Arc<Sensor>,
 }
+
+/// An open capture, and whether it sees everything `open` asked for.
+pub struct Opened {
+    pub cap: pcap::Capture<pcap::Active>,
+    pub link: Link,
+    /// What the filter leaves out because this link would not take it.
+    pub narrow: Option<String>,
+}
+
+/// The configured filter names destination ports, and three kinds of packet
+/// for those ports slip past it: later IP fragments (no port in them), IP
+/// packets with an extension or authentication header, and VLAN-tagged
+/// frames. The parser sorts them out and counts what it cannot inspect.
+/// Widest first; not every kind of link knows VLAN tags.
+pub fn wide_filters(bpf: &str) -> [String; 2] {
+    let one = format!(
+        "({bpf}) or (ip[6:2] & 0x1fff != 0) or (ip[9] = 51) or \
+         (ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))"
+    );
+    // Last, and nested for a second tag: each `vlan` moves the offsets of
+    // everything after it.
+    let tagged = format!("{one} or (vlan and ({one} or (vlan and ({one}))))");
+    [tagged, one]
+}
+
+const MAX_TAGGED_PORTS: usize = 100;
 
 /// Open the device and install the filter. Separate from `start` so a bad
 /// interface or filter is a startup refusal, not a dead capture thread.
-pub fn open(interface: &str, bpf: &str) -> Result<(pcap::Capture<pcap::Active>, Link), String> {
+pub fn open(interface: &str, bpf: &str) -> Result<Opened, String> {
     let mut cap = pcap::Capture::from_device(interface)
         .map_err(|e| e.to_string())?
         .promisc(false)
-        .snaplen(65535)
+        .snaplen(262_144) // GRO/TSO: 65535 of IP plus the link header
+        // The kernel gives every packet a slot of the snap length, so this
+        // is about 1,000 packets, not 64 MB of traffic. In kernel memory it
+        // takes about twice that, outside the process's own limit.
+        .buffer_size(64 << 20)
         .immediate_mode(true)
         .timeout(READ_TIMEOUT_MS)
         .open()
         .map_err(|e| e.to_string())?;
+    let mut narrow = None;
     if !bpf.is_empty() {
-        cap.filter(bpf, true)
-            .map_err(|e| format!("the capture filter was rejected: {e}"))?;
+        let [tagged, one] = wide_filters(bpf);
+        // It names every port three times, and compiling it takes seconds
+        // from about 300 on. Only a very long IPS_EXTRA_PORTS gets there.
+        let tagged_ok = if bpf.matches("port").count() > MAX_TAGGED_PORTS {
+            Err("too many ports for that filter".to_string())
+        } else {
+            cap.filter(&tagged, true).map_err(|e| e.to_string())
+        };
+        if let Err(e) = tagged_ok {
+            narrow = Some(format!("VLAN-tagged frames are not seen ({e})"));
+            if let Err(e) = cap.filter(&one, true) {
+                narrow = Some(format!(
+                    "VLAN-tagged frames, later fragments and IPv6 extension headers are not seen ({e})"
+                ));
+                cap.filter(bpf, true)
+                    .map_err(|e| format!("the capture filter was rejected: {e}"))?;
+            }
+        }
     }
     #[cfg(unix)]
     let cap = cap.setnonblock().map_err(|e| e.to_string())?;
     let dlt = cap.get_datalink().0;
     let link =
         Link::from_linktype(dlt).ok_or_else(|| format!("link type {dlt} is not supported"))?;
-    Ok((cap, link))
+    Ok(Opened { cap, link, narrow })
 }
 
 pub fn start(
-    mut cap: pcap::Capture<pcap::Active>,
+    cap: pcap::Capture<pcap::Active>,
     link: Link,
     sensor: Arc<Sensor>,
     workers: usize,
     queue_max: usize,
 ) -> Running {
-    let (tx, rx) = sync_channel::<Extracted>(queue_max);
-    let rx: Arc<Mutex<Receiver<Extracted>>> = Arc::new(Mutex::new(rx));
-    let counters = Arc::new(Counters::default());
+    // Never closed, not even if its thread panics: the receive-only filter
+    // (lockdown.rs) goes by descriptor number, and the next file opened would
+    // get this number and be refused every write. The process is about to end.
+    let mut cap = ManuallyDrop::new(cap);
     let stop = Arc::new(AtomicBool::new(false));
-    let queued = Arc::new(AtomicU64::new(0));
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
 
+    // One queue per worker, picked by flow: a flow's packets are inspected
+    // in order, and workers share no lock.
+    let mut txs = Vec::new();
     let mut handles = Vec::new();
     for i in 0..workers {
-        let (rx, sensor, queued) = (rx.clone(), sensor.clone(), queued.clone());
+        let (tx, rx) = sync_channel::<Job>(queue_max.div_ceil(workers));
+        txs.push(tx);
+        let (sensor, bytes) = (sensor.clone(), queued_bytes.clone());
         handles.push(
             std::thread::Builder::new()
                 .name(format!("ips-worker-{i}"))
-                .spawn(move || loop {
-                    let item = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
-                    match item {
-                        Ok(item) => {
-                            queued.fetch_sub(1, Ordering::Relaxed);
-                            sensor.process(&item);
-                        }
-                        Err(_) => return,
-                    }
-                })
+                .spawn(move || worker(&sensor, rx, &bytes))
                 .expect("spawn worker"),
         );
     }
 
-    let (c, s, q, sensor2) = (
-        counters.clone(),
-        stop.clone(),
-        queued.clone(),
-        sensor.clone(),
-    );
+    let (s, q, held) = (stop.clone(), queued_bytes, sensor.clone());
     let capture = std::thread::Builder::new()
         .name("ips-capture".into())
         .spawn(move || {
+            let m = &sensor.stats;
+            let mut next_stats = Instant::now();
             while !s.load(Ordering::Relaxed) {
+                if Instant::now() >= next_stats {
+                    next_stats = Instant::now() + Duration::from_secs(1);
+                    note_kernel(&mut cap, m);
+                }
                 let frame = match cap.next_packet() {
                     Ok(p) => p,
                     Err(pcap::Error::TimeoutExpired) => {
@@ -140,31 +207,103 @@ pub fn start(
                     }
                     Err(e) => return Err(e.to_string()),
                 };
-                c.captured.fetch_add(1, Ordering::Relaxed);
-                let Some(item) = extract(frame.data, link) else {
-                    sensor2.metrics.record(0.0);
-                    continue;
-                };
-                q.fetch_add(1, Ordering::Relaxed);
-                match tx.try_send(item) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                        q.fetch_sub(1, Ordering::Relaxed);
-                        sensor2.metrics.record(0.0);
-                        note_drop(&c, &sensor2);
+                add(&m.captured);
+                #[cfg(feature = "fault")]
+                if frame.data.ends_with(b"KILL-CAPTURE") {
+                    panic!("injected fault");
+                }
+                // A frame that finds a bug in the parser costs that frame.
+                let p = match catch_unwind(AssertUnwindSafe(|| parse(frame.data, link))) {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(why)) => {
+                        m.skip(why);
+                        continue;
                     }
+                    Err(_) => {
+                        add(&m.panics);
+                        continue;
+                    }
+                };
+                let n = p.payload.len();
+                if q.load(Ordering::Relaxed) + n > QUEUE_BYTES {
+                    add(&m.queue_dropped);
+                    continue;
+                }
+                let job = Job {
+                    src: p.src,
+                    dst: p.dst,
+                    src_port: p.src_port,
+                    dst_port: p.dst_port,
+                    blockable: p.blockable,
+                    payload: p.payload.into(),
+                };
+                q.fetch_add(n, Ordering::Relaxed);
+                add(&m.queued);
+                match txs[p.worker(txs.len())].try_send(job) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        q.fetch_sub(n, Ordering::Relaxed);
+                        m.queued.fetch_sub(1, Ordering::Relaxed);
+                        add(&m.queue_dropped);
+                    }
+                    Err(TrySendError::Disconnected(_)) => return Err("a worker thread died".into()),
                 }
             }
+            note_kernel(&mut cap, m);
             Ok(())
         })
         .expect("spawn capture");
 
     Running {
-        counters,
         stop,
         capture: Some(capture),
         workers: handles,
-        queued,
+        sensor: held,
+    }
+}
+
+fn note_kernel(cap: &mut pcap::Capture<pcap::Active>, m: &Stats) {
+    if let Ok(st) = cap.stats() {
+        m.kernel_dropped
+            .store(st.dropped as u64 + st.if_dropped as u64, Ordering::Relaxed);
+    }
+}
+
+/// A panic costs the packet that caused it, not the worker: an attacker who
+/// finds one must not be able to switch the sensor off with it.
+fn worker(sensor: &Sensor, rx: Receiver<Job>, bytes: &AtomicUsize) {
+    let mut sc = Scratch::default();
+    for job in rx {
+        #[cfg(feature = "fault")]
+        if job.payload.starts_with(b"KILL-WORKER") {
+            return;
+        }
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(feature = "fault")]
+            fault(sensor, &job.payload);
+            sensor.inspect(&job.packet(), &mut sc);
+        }));
+        bytes.fetch_sub(job.payload.len(), Ordering::Relaxed);
+        sensor.stats.queued.fetch_sub(1, Ordering::Relaxed);
+        if r.is_err() {
+            sc = Scratch::default();
+            add(&sensor.stats.panics);
+        }
+    }
+}
+
+/// What the live tests can ask for by payload.
+#[cfg(feature = "fault")]
+fn fault(sensor: &Sensor, payload: &[u8]) {
+    assert!(!payload.starts_with(b"PANIC-WORKER"), "injected fault");
+    if payload.starts_with(b"STALL-WORKER") {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if let (true, Some(b)) = (payload.starts_with(b"KILL-BLOCKER"), &sensor.blocker) {
+        b.block("192.0.2.66", "KILL-BLOCKER", 80, 0.0, None);
+    }
+    if let (true, Some(s)) = (payload.starts_with(b"KILL-SIEM"), &sensor.siem) {
+        s.emit(serde_json::json!({"payload": "KILL-SIEM"}));
     }
 }
 
@@ -187,30 +326,14 @@ fn wait_readable(_cap: &pcap::Capture<pcap::Active>) {
     // Npcap's read timeout already returned after READ_TIMEOUT_MS.
 }
 
-fn note_drop(c: &Counters, sensor: &Sensor) {
-    c.dropped.fetch_add(1, Ordering::Relaxed);
-    c.drops_since_report.fetch_add(1, Ordering::Relaxed);
-    let mut last = c.last_report.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_some_and(|t| t.elapsed() < DROP_INTERVAL) {
-        return;
-    }
-    *last = Some(Instant::now());
-    let count = c.drops_since_report.swap(0, Ordering::Relaxed);
-    let total = c.dropped.load(Ordering::Relaxed);
-    sensor.logger.event(
-        "WARNING",
-        &format!(
-            "Packet queue full -- dropped {count} packet(s) in the last {}s ({total} total); the sensor is \
-             inspecting less traffic than is arriving",
-            DROP_INTERVAL.as_secs()
-        ),
-        Default::default(),
-    );
-}
-
 impl Running {
-    /// Some(error) once the capture thread has died; None while it runs.
+    /// Which thread has died, if one has. A sensor that captures but no
+    /// longer inspects, blocks or reports is as good as stopped, and looks
+    /// healthy: the caller ends the process so the service manager restarts it.
     pub fn failure(&mut self) -> Option<String> {
+        if self.stop.load(Ordering::Relaxed) {
+            return None; // they are finishing because they were asked to
+        }
         if self.capture.as_ref().is_some_and(|h| h.is_finished()) {
             let h = self.capture.take().expect("checked");
             return match h.join() {
@@ -219,11 +342,16 @@ impl Running {
                 Err(_) => Some("capture thread panicked".into()),
             };
         }
+        if let Some(w) = self.workers.iter().find(|w| w.is_finished()) {
+            return Some(format!("{} died", w.thread().name().unwrap_or("a worker")));
+        }
+        if self.sensor.blocker.as_ref().is_some_and(|b| !b.alive()) {
+            return Some("the blocker thread died".into());
+        }
+        if self.sensor.siem.as_ref().is_some_and(|s| !s.alive()) {
+            return Some("the SIEM thread died".into());
+        }
         None
-    }
-
-    pub fn alive(&self) -> bool {
-        self.capture.is_some()
     }
 
     /// Stop capturing, let the workers drain the queue, join everything.
@@ -231,8 +359,10 @@ impl Running {
         self.stop.store(true, Ordering::Relaxed);
         let mut failure = None;
         if let Some(h) = self.capture.take() {
-            if let Ok(Err(e)) = h.join() {
-                failure = Some(e);
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => failure = Some(e),
+                Err(_) => failure = Some("capture thread panicked".into()),
             }
         }
         // The capture thread owned the sender; it is gone, so the workers

@@ -39,6 +39,14 @@ pub fn log_line(
     line
 }
 
+fn also(matched: &[&Rule]) -> String {
+    if matched.len() < 2 {
+        return String::new();
+    }
+    let names: Vec<&str> = matched[1..].iter().map(|r| r.name.as_str()).collect();
+    format!(" (also: {})", names.join("; "))
+}
+
 /// The ALERT line for one packet: the first rule is the attack, the rest are
 /// named in the message. Not a new ` | KEY:` field -- the SIEM's log mapper
 /// parses the known trailing fields and would stop at an unknown one.
@@ -50,12 +58,7 @@ pub fn alert_line(
     seconds: f64,
 ) -> String {
     let primary = matched[0];
-    let also = if matched.len() > 1 {
-        let names: Vec<&str> = matched[1..].iter().map(|r| r.name.as_str()).collect();
-        format!(" (also: {})", names.join("; "))
-    } else {
-        String::new()
-    };
+    let also = also(matched);
     let message = format!(
         "Detected {}{also} from {src_ip}:{dst_port} in {:.2}ms",
         primary.name,
@@ -69,6 +72,34 @@ pub fn alert_line(
         Some(&primary.name),
         Some(dst_port),
         Some(seconds),
+    )
+}
+
+/// The line for hits folded by `alertgate`. An ALERT like any other to the
+/// SIEM, with the number inside the message for the same reason as `also`.
+pub fn repeat_line(
+    timestamp: &str,
+    matched: &[&Rule],
+    src_ip: &str,
+    dst_port: u16,
+    count: u64,
+    mixed: bool,
+) -> String {
+    let primary = matched[0];
+    let kinds = if mixed { " of several kinds" } else { "" };
+    let message = format!(
+        "Detected {}{} from {src_ip}:{dst_port}, {count} more{kinds} since the last line",
+        primary.name,
+        also(matched)
+    );
+    log_line(
+        timestamp,
+        "ALERT",
+        &message,
+        Some(src_ip),
+        Some(&primary.name),
+        Some(dst_port),
+        None,
     )
 }
 

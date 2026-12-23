@@ -60,12 +60,23 @@ jobs:
       - name: Python suite, including Rust parity
         run: python -m pytest -q
 
+      # A second build whose threads can be killed by a test packet.
+      - name: ipsd with fault injection, and the root-only lockdown test
+        if: runner.os == 'Linux'
+        working-directory: ipsd
+        run: |
+          cargo build --release --features live,fault --target-dir target/fault
+          sudo -E env "PATH=$PATH" IPSD_TEST_AS_ROOT=1 \
+            cargo test --release --features live --target-dir target/root --test lockdown
+
       # Root, in throwaway network namespaces: capture, block, list and
       # unblock against a real kernel, as root and as an unprivileged user
       # with capabilities. They skip without root, so they run separately.
       - name: ipsd against a real kernel (network namespaces)
         if: runner.os == 'Linux'
-        run: sudo -E env "PATH=$PATH" python -m pytest -q -rs tests/test_ipsd_live.py
+        run: >
+          sudo -E env "PATH=$PATH" IPSD_TEST_AS_ROOT=1 "IPSD_FAULT_BIN=$PWD/ipsd/target/fault/release/ipsd"
+          python -m pytest -q -rs tests/test_ipsd_live.py
 
       - name: Matcher vectors are current for rules.json
         run: python -m tools.export_matcher_vectors --check

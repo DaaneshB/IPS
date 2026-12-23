@@ -6,99 +6,27 @@
 //!   line, one SIEM detection, one tick of the threshold;
 //! * an allowlisted source is still logged and emitted, never blocked or
 //!   counted;
+//! * repeats of one ALERT are folded into one line a minute (`alertgate`);
+//!   the threshold and the SIEM socket still get every hit;
 //! * a block needs block mode, a proven source (TCP ACK without SYN), at
 //!   least one rule whose action is block, and the threshold -- in that
 //!   order, so alert-only rules and unproven sources never advance it.
 
+use crate::alertgate::AlertGate;
 use crate::blocker::Blocker;
 use crate::config::Config;
-use crate::events::{alert_line, siem_message};
+use crate::decide::{decide, Decision};
+use crate::events::{alert_line, repeat_line, siem_message};
 use crate::logger::{timestamp, Logger};
-use crate::matcher::Matcher;
-use crate::packet::Extracted;
+use crate::matcher::{Matcher, Scratch};
+use crate::packet::{Extracted, Packet};
+use crate::rules::Rule;
 use crate::siem::Siem;
+use crate::stats::{add, Stats};
 use crate::threshold::{ThresholdTracker, MAX_TRACKED};
-use std::collections::VecDeque;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-/// Throughput and detection-latency counters (`PerformanceMetrics`).
-pub struct Metrics {
-    inner: Mutex<MetricsState>,
-}
-
-struct MetricsState {
-    packets: u64,
-    detection_times: VecDeque<f64>,
-    pps: f64,
-    window_start: Instant,
-    window_packets: u64,
-}
-
-pub const METRICS_WINDOW: usize = 1000;
-const RATE_INTERVAL: f64 = 1.0;
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct MetricsStats {
-    pub packets_processed: u64,
-    pub packets_per_second: f64,
-    pub avg_detection_time_ms: f64,
-}
-
-impl Default for Metrics {
-    fn default() -> Self {
-        Metrics {
-            inner: Mutex::new(MetricsState {
-                packets: 0,
-                detection_times: VecDeque::with_capacity(METRICS_WINDOW),
-                pps: 0.0,
-                window_start: Instant::now(),
-                window_packets: 0,
-            }),
-        }
-    }
-}
-
-impl MetricsState {
-    fn roll(&mut self) {
-        let elapsed = self.window_start.elapsed().as_secs_f64();
-        if elapsed >= RATE_INTERVAL {
-            self.pps = self.window_packets as f64 / elapsed;
-            self.window_start = Instant::now();
-            self.window_packets = 0;
-        }
-    }
-}
-
-impl Metrics {
-    pub fn record(&self, detection_time: f64) {
-        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        m.packets += 1;
-        m.window_packets += 1;
-        if detection_time > 0.0 {
-            if m.detection_times.len() == METRICS_WINDOW {
-                m.detection_times.pop_front();
-            }
-            m.detection_times.push_back(detection_time);
-        }
-        m.roll();
-    }
-
-    pub fn stats(&self) -> MetricsStats {
-        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        m.roll();
-        let avg = if m.detection_times.is_empty() {
-            0.0
-        } else {
-            m.detection_times.iter().sum::<f64>() / m.detection_times.len() as f64
-        };
-        MetricsStats {
-            packets_processed: m.packets,
-            packets_per_second: (m.pps * 100.0).round() / 100.0,
-            avg_detection_time_ms: (avg * 1000.0 * 1000.0).round() / 1000.0,
-        }
-    }
-}
 
 /// What happened to one packet, for tests and the replay summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +43,8 @@ pub struct Sensor {
     pub blocker: Option<Blocker>,
     pub siem: Option<Siem>,
     pub logger: Arc<Logger>,
-    pub metrics: Metrics,
+    pub gate: Mutex<AlertGate>,
+    pub stats: Stats,
 }
 
 impl Sensor {
@@ -138,61 +67,67 @@ impl Sensor {
             blocker,
             siem,
             logger,
-            metrics: Metrics::default(),
+            gate: Mutex::new(AlertGate::new(Instant::now())),
+            stats: Stats::default(),
         })
     }
 
-    pub fn process(&self, item: &Extracted) -> Outcome {
+    /// The hot path: None, with nothing allocated, when no rule matches.
+    pub fn inspect(&self, p: &Packet<'_>, sc: &mut Scratch) -> Option<Outcome> {
         let start = Instant::now();
-        let matched = self.matcher.find_all(&item.payload, item.dst_port);
-        let seconds = start.elapsed().as_secs_f64();
-        self.metrics.record(seconds);
+        self.matcher.scan(p.payload, p.dst_port, sc);
+        let took = start.elapsed();
+        self.stats
+            .detect_ns
+            .fetch_add(took.as_nanos() as u64, Relaxed);
+        let outcome = (!sc.found.is_empty()).then(|| {
+            let hits: Vec<usize> = sc.found.iter().map(|&(_, _, i)| i).collect();
+            self.respond(&Extracted::from(*p), &hits, took.as_secs_f64())
+        });
+        // Last, so a packet whose response panics is a panic and nothing else.
+        add(&self.stats.inspected);
+        outcome
+    }
+
+    #[cfg(test)]
+    fn process(&self, item: &Extracted) -> Outcome {
+        let mut sc = Scratch::default();
+        self.matcher
+            .scan(item.payload.as_bytes(), item.dst_port, &mut sc);
+        let hits: Vec<usize> = sc.found.iter().map(|&(_, _, i)| i).collect();
+        self.respond(item, &hits, 0.0)
+    }
+
+    /// A match, once found: ALERT line, allowlist, block decision, SIEM.
+    fn respond(&self, item: &Extracted, hits: &[usize], seconds: f64) -> Outcome {
+        let matched: Vec<&Rule> = hits.iter().map(|&i| &self.matcher.rules()[i]).collect();
         let rules: Vec<String> = matched.iter().map(|r| r.name.clone()).collect();
-        if matched.is_empty() {
-            return Outcome {
-                rules,
-                allowlisted: false,
-                blocked: false,
-            };
-        }
-        self.logger.line(&alert_line(
-            &timestamp(),
-            &matched,
+        let write = self.gate.lock().unwrap_or_else(|e| e.into_inner()).check(
             &item.src_ip,
             item.dst_port,
-            seconds,
-        ));
-
-        let emit = |blocked: bool| {
-            if let Some(siem) = &self.siem {
-                siem.emit(siem_message(
-                    &matched,
-                    &item.src_ip,
-                    item.dst_port,
-                    Some(&item.payload),
-                    blocked,
-                    Some(seconds),
-                ));
-            }
-        };
-
-        if self.cfg.is_allowed(&item.src_ip) {
-            // Still emitted: an allowlisted source must not look like a
-            // detection gap when reviewing SIEM coverage.
-            emit(false);
-            return Outcome {
-                rules,
-                allowlisted: true,
-                blocked: false,
-            };
+            hits,
+            item.blockable,
+            Instant::now(),
+        );
+        if write {
+            self.logger.alert(alert_line(
+                &timestamp(),
+                &matched,
+                &item.src_ip,
+                item.dst_port,
+                seconds,
+            ));
         }
 
+        let decision = decide(
+            self.cfg.mode == "block",
+            self.cfg.is_allowed(&item.src_ip),
+            item.blockable,
+            matched.iter().any(|r| r.may_block()),
+        );
         // Evaluated once: should_block advances the window.
-        let will_block = self.cfg.mode == "block"
-            && item.blockable
-            && matched.iter().any(|r| r.may_block())
-            && self.threshold.should_block(&item.src_ip);
-        if will_block {
+        let blocked = decision == Decision::Count && self.threshold.should_block(&item.src_ip);
+        if blocked {
             if let Some(b) = &self.blocker {
                 b.block(
                     &item.src_ip,
@@ -203,13 +138,43 @@ impl Sensor {
                 );
             }
         }
-        // The block *decision*: the firewall result arrives later, and a
-        // failure is logged as ERROR by the blocker.
-        emit(will_block);
+        // `blocked` is the decision: the firewall's answer comes later, and
+        // a failure is logged as ERROR by the blocker. An allowlisted source
+        // is still sent, or it would look like a gap in detection.
+        if let Some(siem) = &self.siem {
+            siem.emit(siem_message(
+                &matched,
+                &item.src_ip,
+                item.dst_port,
+                Some(&item.payload),
+                blocked,
+                Some(seconds),
+            ));
+        }
         Outcome {
             rules,
-            allowlisted: false,
-            blocked: will_block,
+            allowlisted: decision == Decision::Allowlisted,
+            blocked,
+        }
+    }
+
+    /// Write the lines for folded alerts that are due; all of them at the end.
+    pub fn flush_alerts(&self, all: bool) {
+        let due = self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush(Instant::now(), all);
+        for r in due {
+            let rules: Vec<&Rule> = r.rules.iter().map(|&i| &self.matcher.rules()[i]).collect();
+            self.logger.alert(repeat_line(
+                &timestamp(),
+                &rules,
+                &r.src,
+                r.port,
+                r.count,
+                r.mixed,
+            ));
         }
     }
 }

@@ -197,8 +197,21 @@ impl Config {
         let conntrack_check = choice(env, "IPS_CONNTRACK_CHECK", "auto", &["auto", "on", "off"])?;
         let decode_payloads = env("IPS_DECODE_PAYLOADS").as_deref() != Some("0");
         let firewall = choice(env, "IPS_FIREWALL", "ipset", &["iptables", "ipset"])?;
-        let num_workers = env_int(env, "IPS_NUM_WORKERS", 2, 1)?;
+        let num_workers = env_int(env, "IPS_NUM_WORKERS", 1, 1)?;
         let queue_maxsize = env_int(env, "IPS_QUEUE_MAXSIZE", 10000, 1)?;
+
+        // A bad port used to turn the feed off without a word, which looks
+        // the same as a quiet network.
+        let siem_emit = env("IPS_SIEM_EMIT").as_deref() != Some("0");
+        let siem_port = env("SOC_INGEST_PORT").unwrap_or_else(|| "5140".into());
+        let digits = !siem_port.is_empty() && siem_port.bytes().all(|b| b.is_ascii_digit());
+        if siem_emit && !(digits && siem_port.parse::<u16>().is_ok_and(|p| p > 0)) {
+            anyhow::bail!(
+                "SOC_INGEST_PORT={} is not a port (1-65535). Set IPS_SIEM_EMIT=0 to run without \
+                 the SIEM.",
+                repr(&siem_port)
+            );
+        }
 
         let mut rules = rules::load_rules(rules_path)?;
         let pairs = rules::parse_extra_ports(env("IPS_EXTRA_PORTS").as_deref())?;
@@ -225,9 +238,9 @@ impl Config {
             extra_ports,
             monitored_ports,
             bpf_filter,
-            siem_emit: env("IPS_SIEM_EMIT").as_deref() != Some("0"),
+            siem_emit,
             siem_host: env("SOC_INGEST_HOST").unwrap_or_else(|| "127.0.0.1".into()),
-            siem_port: env("SOC_INGEST_PORT").unwrap_or_else(|| "5140".into()),
+            siem_port,
             rules,
             allowed,
             operator_allowlist,

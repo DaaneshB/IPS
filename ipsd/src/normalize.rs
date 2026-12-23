@@ -28,7 +28,25 @@ pub fn normalize_payload(text: &str) -> String {
 
 /// Unicode full case folding: Python's `str.casefold()`.
 pub fn fold(text: &str) -> String {
-    caseless::default_case_fold_str(text)
+    // ASCII folds to lower case and to nothing else, so only the runs that
+    // are not ASCII go through the Unicode table.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let n = rest
+            .bytes()
+            .position(|b| !b.is_ascii())
+            .unwrap_or(rest.len());
+        out.extend(rest[..n].chars().map(|c| c.to_ascii_lowercase()));
+        rest = &rest[n..];
+        let n = rest
+            .bytes()
+            .position(|b| b.is_ascii())
+            .unwrap_or(rest.len());
+        out.push_str(&caseless::default_case_fold_str(&rest[..n]));
+        rest = &rest[n..];
+    }
+    out
 }
 
 /// Bytes off the wire to text the way the Python sensor does it:

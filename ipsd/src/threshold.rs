@@ -12,8 +12,8 @@
 //! Time is a parameter (`should_block_at`) so tests can drive the clock.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub const SWEEP_INTERVAL: f64 = 30.0;
 pub const MAX_TRACKED: usize = 50_000;
@@ -47,11 +47,11 @@ pub struct ThresholdStats {
     pub evictions: u64,
 }
 
+/// Seconds on the monotonic clock. The wall clock can be stepped (NTP at
+/// boot), which emptied every window or kept old hits alive.
 pub fn now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 impl ThresholdTracker {
@@ -186,6 +186,14 @@ impl ThresholdTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_starts_with_the_process() {
+        // Not the wall clock, which would say 1.8 billion and can be stepped.
+        let a = now_secs();
+        assert!((0.0..3600.0).contains(&a));
+        assert!(now_secs() >= a);
+    }
 
     #[test]
     fn blocks_at_the_count_within_the_window() {

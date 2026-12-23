@@ -424,8 +424,7 @@ def render_rust(rust: dict | None, detect_t: dict) -> list[str]:
     L.append("Not like for like in the Rust sensor's favour: its first row includes "
              "parsing each frame from raw bytes, where Python's is handed packets scapy "
              "already dissected while reading the file. Neither includes reading the "
-             "pcap or capture. This is the offline core only; ipsd does not capture "
-             "or block yet (plan phases 6-9).")
+             "pcap or capture.")
     L.append("")
     return L
 

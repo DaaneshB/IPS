@@ -187,15 +187,47 @@ Live, on Linux (the honeypot VPS):
 
 ```bash
 sudo IPS_INTERFACE=eth0 IPS_MODE=alert ./ipsd/target/release/ipsd run
+ipsd status                # exit code 0 working, 1 losing packets, 2 stopped or silent
 ipsd list                  # what this IPS has blocked
 ipsd unblock --all         # undo it
 ```
 
 It does not need root. `ipsd/deploy/ipsd.service` runs it as its own user
-with only `CAP_NET_RAW` and `CAP_NET_ADMIN`; `ipsd/Dockerfile` does the
-same in a container (`docker build -f ipsd/Dockerfile -t ipsd .` from this
+with only `CAP_NET_RAW` (block mode also needs `CAP_NET_ADMIN`; the file says
+where); `ipsd/Dockerfile` runs it as its own user in a container (`docker build -f ipsd/Dockerfile -t ipsd .` from this
 directory; the run command is at the top of the file). Both start in alert
 mode and use the ipset backend.
+
+What it reports, in `ips_events.log`:
+
+- **Every packet has one counter**: inspected, empty, other protocol,
+  fragment, unparsed, dropped at the queue, or lost to a panic. Packets the
+  kernel dropped are shown beside them. Queue, kernel and panic losses raise
+  `NOT INSPECTED: n packet(s)` within 5 seconds.
+- **`Health: ...` once a minute**, at the start and at the end: mode,
+  interface, rules and their hash, all the counters. The same facts go to
+  `<log file>.health`, which `ipsd status` reads.
+- **At most 200 ALERT lines a second.** For one source, port and set of rules
+  the first 10 are written, then one line a minute says how many more there
+  were. UDP and TCP without ACK have their own half of that, so a flood of
+  forged UDP does not push out attacks over TCP. A flood of forged TCP ACK
+  packets still can. What no line mentions is counted as `untold`, and the
+  health line turns into a WARNING. The block threshold
+  and the SIEM socket still get every hit.
+- **At 512 MB the file takes no more alerts** until something rotates it;
+  health lines still fit. `deploy/honeypot-vps.sh` sets that up on the VPS.
+  Anywhere else, give logrotate the file (`daily`, `maxsize 200M`, `create`),
+  and a container `--log-opt max-size=50m` for its copy on stdout.
+
+If any of its threads dies the process ends with exit code 3, so the service
+manager restarts it. A packet that crashes the parser or the matcher costs
+that packet only.
+
+On Linux the capture socket is receive-only: a seccomp filter refuses every
+call that could send on it, and ipsd does not start if the filter cannot be
+installed. In alert mode the network capabilities are dropped as well. In
+block mode they are kept for the firewall tools, so there a taken-over ipsd
+could still open a new raw socket.
 
 What is tested, and how:
 
@@ -205,12 +237,16 @@ What is tested, and how:
 - `tests/test_ipsd_live.py`: against a real kernel, in throwaway network
   namespaces -- capture, block (iptables and ipset), the next connection
   dropped, `list`, `unblock`; alert mode installs nothing; conntrack-on
-  refuses without conntrack; a full queue drops and says so; and all of it
-  as an unprivileged user with the two capabilities. Needs Linux and root;
+  refuses without conntrack; floods, VLAN tags, IPv6 extension headers and
+  fragments, with counters that add up; and blocking as an unprivileged user
+  with the two capabilities. With `IPSD_FAULT_BIN` set to a build with
+  `--features live,fault` it also kills each kind of thread in turn. Needs Linux and root;
   skips everywhere else, so it never touches a developer machine's
   firewall.
 - `ips-eval baseline` replays every evaluation corpus through `ipsd` when it
   is built and records whether the events matched.
+- `ipsd/tests/lockdown.rs`: every way to send on a real capture socket is
+  refused, and what the sensor needs still works. Needs root.
 
 When `rules.json` changes, regenerate the matcher vectors with
 `python -m tools.export_matcher_vectors`.
@@ -219,12 +255,23 @@ KNOWN LIMITATIONS: IPv6 blocking is implemented (ip6tables, the
 `ips-block6` set) but the namespace test skips it where the kernel has no
 IPv6, as the development container's did. Windows live capture builds
 against the Npcap SDK and has not been run; Windows blocking (netsh) is
-ported but untested. The systemd unit has not been run under systemd.
+ported but untested. The systemd unit has run in a systemd container, with
+the settings of `deploy/honeypot-vps.sh`, not on a VPS.
 
 KNOWN DIFFERENCE: the Python sensor inspects a payload only when scapy
 leaves it undissected (`Raw`). On a port where scapy has a dissector (DNS,
 SMB, NTP, ...) and the bytes parse as that protocol, Python skips it and
 `ipsd` inspects it. No port in `rules.json` is affected today.
+Counting, alert folding, health lines and the receive-only socket are in
+`ipsd` alone; none of them changes what is detected.
+
+Only `ipsd` captures VLAN-tagged frames, IPv6 packets with extension headers
+and later fragments; the Python sensor's filter leaves them out.
+
+Rules are not compiled for 443, 636 and 8443, where the payload is normally
+encrypted and a match is chance. On 22 only the banner rules (`SSH-...`)
+remain. If something speaks plain HTTP on 443, as the honeypot does, say so
+with `IPS_EXTRA_PORTS=443:80`; the VPS deploy script does.
 
 
 ## Running it

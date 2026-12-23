@@ -87,6 +87,17 @@ pub fn parse_rules(value: Value, shown: &str) -> anyhow::Result<Vec<Rule>> {
         if map["ports"].as_array().map_or(true, Vec::is_empty) {
             return Err(refuse(format!("rule '{name}' has no ports")));
         }
+        // Absent means block, as before the field existed. Anything else
+        // unknown used to mean alert, so `"Block"` quietly never blocked.
+        match map.get("action") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(a)) if a == "block" || a == "alert" => {}
+            Some(other) => {
+                return Err(refuse(format!(
+                    "rule '{name}' has action {other}, which is not block or alert"
+                )))
+            }
+        }
         let rule: Rule = serde_json::from_value(item)
             .map_err(|e| refuse(format!("rule '{name}' is malformed: {e}")))?;
         rules.push(rule);

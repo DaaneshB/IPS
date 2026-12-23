@@ -45,9 +45,9 @@
       63
     ],
     "rule-coverage": [
-      458,
-      458
+      302,
+      302
     ]
   },
-  "label": "phase 1 + ipsd (2026-12-14)"
+  "label": "ipsd steps 0 to 2 (2026-12-23)"
 }

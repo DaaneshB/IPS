@@ -374,7 +374,7 @@ UNCAPPED_LIVE_BLOCKING = (
 )
 
 # Packet-inspection worker pool and bounded hand-off queue.
-NUM_WORKERS = _env_int("IPS_NUM_WORKERS", 2, minimum=1)
+NUM_WORKERS = _env_int("IPS_NUM_WORKERS", 1, minimum=1)
 QUEUE_MAXSIZE = _env_int("IPS_QUEUE_MAXSIZE", 10000, minimum=1)
 
 # Performance configuration for packet inspection pipeline
@@ -391,8 +391,18 @@ PACKET_PROCESSING_CONFIG = {
     "timeout": None,
 }
 
+# The SIEM collector's port. A typo here used to turn the feed off without a
+# word, which looks the same as a quiet network.
+if os.environ.get("IPS_SIEM_EMIT", "1") != "0":
+    _ingest_port = os.environ.get("SOC_INGEST_PORT", "5140")
+    if not (_ingest_port.isascii() and _ingest_port.isdigit() and 1 <= int(_ingest_port) <= 65535):
+        raise ValueError(
+            f"SOC_INGEST_PORT={_ingest_port!r} is not a port (1-65535). "
+            f"Set IPS_SIEM_EMIT=0 to run without the SIEM."
+        )
+
 # Load signature-based detection rules from JSON file
-# Rules cover 7+ critical ports: HTTP (80), HTTPS (443), FTP (21), SSH (22), SMTP (25), MySQL (3306), PostgreSQL (5432)
+# Not 443, 636 or 8443: what is on the wire there is encrypted (ips_json.py).
 def load_rules(rules_file=None):
     """Load detection rules from a JSON file.
 
@@ -437,6 +447,14 @@ def load_rules(rules_file=None):
         if not isinstance(rule["ports"], list) or not rule["ports"]:
             raise RuntimeError(
                 f"IPS refusing to start: rule '{rule['name']}' has no ports"
+            )
+        # Absent means block, as it did before the field existed. Anything
+        # else unknown used to mean alert, so `"Block"` quietly never blocked.
+        action = rule.get("action")
+        if action is not None and action not in _MODE_CHOICES:
+            raise RuntimeError(
+                f"IPS refusing to start: rule '{rule['name']}' has action "
+                f"{json.dumps(action)}, which is not block or alert"
             )
     return rules
 

@@ -48,6 +48,8 @@ libc = { version = "0.2", optional = true }
 [features]
 default = []
 live = ["dep:pcap", "dep:ctrlc", "dep:libc"]
+# Test only: payloads that kill a thread, for tests/test_ipsd_live.py. Never ship it.
+fault = []
 
 [dev-dependencies]
 base64 = "0.22"
