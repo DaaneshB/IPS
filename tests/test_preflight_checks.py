@@ -94,3 +94,17 @@ def test_block_mode_on_a_live_interface_is_still_refused(monkeypatch):
     problem = sniffer._preflight()
     assert problem is not None
     assert "IPS_CONFIRM_BLOCK" in problem
+
+
+def test_block_mode_without_an_allowlist_is_refused(monkeypatch):
+    monkeypatch.setattr(config, "BLOCK_WITHOUT_ALLOWLIST", True)
+    problem = sniffer._preflight()
+    assert problem is not None
+    assert "IPS_ALLOWED_IPS" in problem
+
+
+def test_uncapped_iptables_blocking_on_a_live_interface_is_refused(monkeypatch):
+    monkeypatch.setattr(config, "UNCAPPED_LIVE_BLOCKING", True)
+    problem = sniffer._preflight()
+    assert problem is not None
+    assert "IPS_FIREWALL=ipset" in problem

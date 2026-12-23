@@ -31,12 +31,32 @@ Disable explicitly with IPS_SIEM_EMIT=0.
 from __future__ import annotations
 
 import os
+import queue
+import threading
+import time
 from typing import Any, Optional
 
 _emit_fn = None
 _client = None
 _checked = False
 _warned = False
+
+#: Hand-off between the inspection workers and the one thread that talks to
+#: the SIEM. Delivery used to run on the inspection worker itself: a collector
+#: that accepted and then stopped reading cost each detection the 0.25s send
+#: timeout (0.5s with the reconnect), so two workers managed 4-8 detections a
+#: second, the packet queue filled and capture dropped packets. Two workers
+#: also shared `_client` with no lock, so their writes could interleave inside
+#: one NDJSON line. Now workers only enqueue, and only the emitter thread
+#: touches `_client` or `_emit_fn`.
+EMIT_QUEUE_MAXSIZE = 1000
+_queue: "queue.Queue[Optional[dict]]" = queue.Queue(maxsize=EMIT_QUEUE_MAXSIZE)
+_emitter: Optional[threading.Thread] = None
+_emitter_lock = threading.Lock()
+#: Detections dropped because the emit queue was full. The SIEM missed them;
+#: the text log did not.
+dropped = 0
+_drop_warned = False
 
 def _endpoint() -> tuple[str, int]:
     """Collector address, read at resolve time rather than import time.
@@ -138,12 +158,55 @@ class _SocketClient:
         return False
 
 
+def _emit_loop(q: "queue.Queue[Optional[dict]]") -> None:
+    while True:
+        item = q.get()
+        try:
+            if item is None:
+                return
+            _deliver(**item)
+        finally:
+            q.task_done()
+
+
+def _ensure_emitter() -> None:
+    global _emitter
+    with _emitter_lock:
+        if _emitter is None or not _emitter.is_alive():
+            _emitter = threading.Thread(target=_emit_loop, args=(_queue,),
+                                        name="ips-siem-emit", daemon=True)
+            _emitter.start()
+
+
+def flush(timeout: float = 2.0) -> bool:
+    """Wait until everything queued so far is delivered (or given up on).
+
+    For tests and shutdown. Returns False if the timeout passed first.
+    """
+    deadline = time.monotonic() + timeout
+    while _queue.unfinished_tasks:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
 def reset() -> None:
     """Clear the cached lookup. For tests that toggle the environment."""
-    global _emit_fn, _client, _checked, _warned
+    global _emit_fn, _client, _checked, _warned, _emitter, _queue, dropped, _drop_warned
+    with _emitter_lock:
+        if _emitter is not None and _emitter.is_alive():
+            try:
+                _queue.put(None, timeout=1)
+            except queue.Full:
+                pass
+            _emitter.join(timeout=2)
+        _emitter = None
+        _queue = queue.Queue(maxsize=EMIT_QUEUE_MAXSIZE)
     if _client is not None:
         _client.close()
     _emit_fn, _client, _checked, _warned = None, None, False, False
+    dropped, _drop_warned = 0, False
 
 
 def enabled() -> bool:
@@ -168,11 +231,47 @@ def emit_detection(
     payload: Optional[str] = None,
     blocked: bool = False,
     response_time_s: Optional[float] = None,
+    also: Optional[list] = None,
 ) -> None:
-    """Best-effort structured emit. Never raises, never blocks detection."""
-    target = _resolve()
-    if target is None:
-        return
+    """Best-effort structured emit. Never raises, never blocks detection.
+
+    Enqueues and returns; delivery happens on the emitter thread. A full
+    queue drops the detection for the SIEM (counted in `dropped`, warned
+    once) rather than stalling inspection.
+    """
+    global dropped, _drop_warned
+    try:
+        if _resolve() is None:
+            return
+        _ensure_emitter()
+        _queue.put_nowait({
+            "rule": rule, "src_ip": src_ip, "dst_port": dst_port,
+            "payload": payload, "blocked": blocked,
+            "response_time_s": response_time_s,
+            "also": list(also or []),
+        })
+    except queue.Full:
+        dropped += 1
+        if not _drop_warned:
+            _drop_warned = True
+            print(f"[siem] emit queue full ({EMIT_QUEUE_MAXSIZE}); dropping "
+                  f"structured detections until the collector catches up. "
+                  f"ips_events.log still has them.")
+    except Exception:  # noqa: BLE001 - the SIEM must never break the sensor
+        pass
+
+
+def _deliver(
+    *,
+    rule: dict[str, Any],
+    src_ip: Optional[str],
+    dst_port: Optional[int],
+    payload: Optional[str] = None,
+    blocked: bool = False,
+    response_time_s: Optional[float] = None,
+    also: Optional[list] = None,
+) -> None:
+    """Send one detection. Runs on the emitter thread only."""
     try:
         if _client is not None:
             message = {
@@ -193,17 +292,24 @@ def emit_detection(
                 message["payload"] = payload[:2048]
             if response_time_s is not None:
                 message["response_time_s"] = response_time_s
+            if also:
+                # The other rules that matched the same packet. Additive: a
+                # receiver that predates it reads `rule` and ignores this.
+                message["also_matched"] = [r.get("name") for r in also]
             _client.send(message)
             return
 
-        _emit_fn(
-            rule=rule,
-            src_ip=src_ip,
-            dst_port=dst_port,
-            payload=payload,
-            blocked=blocked,
-            response_time_s=response_time_s,
-        )
+        kwargs = dict(rule=rule, src_ip=src_ip, dst_port=dst_port, payload=payload,
+                      blocked=blocked, response_time_s=response_time_s)
+        if also:
+            try:
+                _emit_fn(**kwargs, also_matched=[r.get("name") for r in also])
+                return
+            except TypeError:
+                # An installed soc_core older than the also_matched field:
+                # send the primary rule only rather than lose the detection.
+                pass
+        _emit_fn(**kwargs)
     except Exception as exc:  # noqa: BLE001
         # A SIEM that is down must degrade the SIEM, not the sensor. Warn once
         # so the failure is visible, then stay silent rather than printing a

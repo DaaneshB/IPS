@@ -7,6 +7,14 @@ import pytest
 import Handling.post_detection as pd
 
 
+@pytest.fixture(autouse=True)
+def _plain_iptables_no_conntrack(monkeypatch):
+    """These tests are about the iptables path. The conntrack check and the
+    ipset backend have their own tests in test_firewall_backends.py."""
+    monkeypatch.setattr(pd._config, "CONNTRACK_CHECK", "off")
+    monkeypatch.setattr(pd._config, "FIREWALL_BACKEND", "iptables")
+
+
 def test_log_event_writes_formatted_forensic_fields(tmp_path, monkeypatch, capsys):
     log_file = tmp_path / "events.log"
     monkeypatch.setattr(pd, "LOG_FILE", str(log_file))
@@ -70,7 +78,7 @@ def test_firewall_rule_exists_reflects_return_code(monkeypatch):
 def test_block_ip_enqueues_new_ip(monkeypatch):
     enqueued = []
     monkeypatch.setattr(pd, "_ensure_blocker_started", lambda: None)
-    monkeypatch.setattr(pd._block_queue, "put", lambda item: enqueued.append(item))
+    monkeypatch.setattr(pd._block_queue, "put_nowait", lambda item: enqueued.append(item))
 
     pd.block_ip("203.0.113.7", attack_type="SQLi", port=80)
     assert len(enqueued) == 1
@@ -80,7 +88,7 @@ def test_block_ip_enqueues_new_ip(monkeypatch):
 def test_block_ip_skips_already_blocked_ip(monkeypatch):
     enqueued = []
     monkeypatch.setattr(pd, "_ensure_blocker_started", lambda: None)
-    monkeypatch.setattr(pd._block_queue, "put", lambda item: enqueued.append(item))
+    monkeypatch.setattr(pd._block_queue, "put_nowait", lambda item: enqueued.append(item))
     pd._mark_blocked("203.0.113.8")
 
     pd.block_ip("203.0.113.8")
@@ -137,9 +145,12 @@ def test_unblock_removes_the_rule_block_installs(monkeypatch):
             name = f"name={pd._rule_name('198.51.100.4')}"
             assert name in install and name in remove, (install, remove)
         else:
-            assert install[:2] == ["iptables", "-A"]
+            # Inserted at the top: appended after ufw's ACCEPTs it never fires.
+            assert install[:4] == ["iptables", "-I", "INPUT", "1"]
             assert remove[:2] == ["iptables", "-D"]
-            assert install[2:] == remove[2:], "the rule spec must be identical"
+            # Position ("1") is an -I argument, not part of the rule spec.
+            assert [install[2]] + install[4:] == remove[2:], \
+                "the rule spec must be identical"
 
 
 @pytest.mark.parametrize("windows,output,expected", [
@@ -206,7 +217,8 @@ def test_install_and_removal_specs_are_identical():
         remove = pd._unblock_command("198.51.100.4")
         assert pd.RULE_COMMENT in " ".join(install)
         assert pd.RULE_COMMENT in " ".join(remove)
-        assert install[2:] == remove[2:], (install, remove)
+        # The position after -I INPUT is not part of the spec -D matches on.
+        assert [install[2]] + install[4:] == remove[2:], (install, remove)
 
 
 def test_a_failed_removal_keeps_the_address_marked_blocked(monkeypatch):

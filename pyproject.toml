@@ -36,6 +36,7 @@ dev = ["pytest>=7.0.0", "flask>=3.0.0"]
 ips-sniffer = "Handling.sniffer:_main"
 ips-unblock = "tools.unblock:main"
 ips-simulate = "tools.traffic_simulator:main"
+ips-eval = "tools.ips_eval:main"
 
 [tool.setuptools.packages.find]
 # Explicit: this is a flat layout with several top-level directories, and

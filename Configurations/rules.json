@@ -8,7 +8,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [1]",
@@ -19,7 +22,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [2]",
@@ -30,7 +36,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection (Boolean Blind)",
@@ -41,7 +50,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection (Comment-Based)",
@@ -52,7 +64,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [5]",
@@ -63,7 +78,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [6]",
@@ -74,7 +92,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection (Time-Based)",
@@ -85,7 +106,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection (Stacked Queries)",
@@ -96,7 +120,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [9]",
@@ -107,7 +134,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [10]",
@@ -118,7 +148,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [11]",
@@ -129,7 +162,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [12]",
@@ -140,7 +176,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection Attempt [13]",
@@ -151,7 +190,10 @@
             3306,
             5432,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "Cross-Site Scripting (XSS)",
@@ -160,7 +202,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "JavaScript Event Handler Injection",
@@ -169,7 +214,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "SVG/XML Injection (XSS)",
@@ -178,7 +226,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "HTML5 Event Handler Injection",
@@ -187,7 +238,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "Cross-Site Scripting Attempt [4]",
@@ -196,7 +250,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "Cross-Site Scripting Attempt [5]",
@@ -205,7 +262,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "Cross-Site Scripting Attempt [6]",
@@ -214,7 +274,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "Cross-Site Scripting Attempt [7]",
@@ -223,7 +286,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "Path Traversal Dot-Dot",
@@ -233,7 +299,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Path Traversal Attempt [1]",
@@ -243,7 +312,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Path Traversal Attempt [2]",
@@ -253,7 +325,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Path Traversal Attempt [3]",
@@ -263,7 +338,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Path Traversal Attempt [4]",
@@ -273,7 +351,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Path Traversal Attempt [5]",
@@ -283,7 +364,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Directory Traversal (Windows)",
@@ -293,7 +377,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Path Traversal (Absolute Path)",
@@ -303,7 +390,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Path Traversal Attempt [8]",
@@ -313,7 +403,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Password File Access (Linux)",
@@ -325,7 +418,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Directory Traversal (Linux)",
@@ -337,7 +433,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Private Key Theft (RSA)",
@@ -349,7 +448,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Private Key Theft (OpenSSH)",
@@ -361,7 +463,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "AWS Credentials Exposure",
@@ -373,7 +478,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Credential or Secret Exposure [5]",
@@ -385,7 +493,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Credential or Secret Exposure [6]",
@@ -397,7 +508,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Credential or Secret Exposure [7]",
@@ -409,7 +523,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Database Connection String Leak",
@@ -421,7 +538,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Credential or Secret Exposure [9]",
@@ -433,7 +553,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Credential or Secret Exposure [10]",
@@ -445,7 +568,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Credential or Secret Exposure [11]",
@@ -457,7 +583,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Credential or Secret Exposure [12]",
@@ -469,7 +598,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Credential or Secret Exposure [13]",
@@ -481,7 +613,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "RCE (Bash Injection)",
@@ -491,7 +626,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "Command Injection (Linux)",
@@ -501,7 +639,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "Command Injection (Windows)",
@@ -511,7 +652,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "Command Injection (Backtick)",
@@ -521,7 +665,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "Perl Command Injection",
@@ -531,7 +678,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [5]",
@@ -541,7 +691,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [6]",
@@ -551,7 +704,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [7]",
@@ -561,7 +717,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [8]",
@@ -571,7 +730,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [9]",
@@ -581,7 +743,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [10]",
@@ -591,7 +756,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [11]",
@@ -601,7 +769,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [12]",
@@ -611,7 +782,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [13]",
@@ -621,7 +795,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "OS Command Injection Attempt [14]",
@@ -631,7 +808,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
     },
     {
         "name": "PHP Reverse Shell",
@@ -640,7 +820,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
     },
     {
         "name": "PHP Web Shell Upload",
@@ -649,7 +832,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
     },
     {
         "name": "Web Shell Upload or Invocation [2]",
@@ -658,7 +844,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
     },
     {
         "name": "Web Shell Upload or Invocation [3]",
@@ -667,7 +856,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
     },
     {
         "name": "Web Shell Upload or Invocation [4]",
@@ -676,7 +868,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
     },
     {
         "name": "Web Shell Upload or Invocation [5]",
@@ -685,7 +880,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
     },
     {
         "name": "Web Shell Upload or Invocation [6]",
@@ -694,7 +892,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
     },
     {
         "name": "Remote Code Execution (Log4j)",
@@ -706,7 +907,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "Public Application Exploitation [1]",
@@ -718,7 +922,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "Public Application Exploitation [2]",
@@ -730,7 +937,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "Public Application Exploitation [3]",
@@ -742,7 +952,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "Public Application Exploitation [4]",
@@ -754,7 +967,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "XML External Entity (XXE)",
@@ -766,7 +982,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "Public Application Exploitation [6]",
@@ -778,7 +997,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "LDAP Injection",
@@ -790,7 +1012,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "Public Application Exploitation [8]",
@@ -802,7 +1027,10 @@
             636,
             8080,
             8443
-        ]
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "Local or Remote File Inclusion [0]",
@@ -811,7 +1039,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
     },
     {
         "name": "Local or Remote File Inclusion [1]",
@@ -820,7 +1051,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
     },
     {
         "name": "Local or Remote File Inclusion [2]",
@@ -829,7 +1063,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
     },
     {
         "name": "Local or Remote File Inclusion [3]",
@@ -838,7 +1075,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
     },
     {
         "name": "Local or Remote File Inclusion [4]",
@@ -847,7 +1087,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
     },
     {
         "name": "SSH Brute Force Indicator",
@@ -857,7 +1100,10 @@
             22,
             80,
             443
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
     },
     {
         "name": "Brute Force Indicator [1]",
@@ -867,7 +1113,10 @@
             22,
             80,
             443
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
     },
     {
         "name": "Brute Force Indicator [2]",
@@ -877,7 +1126,10 @@
             22,
             80,
             443
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
     },
     {
         "name": "Brute Force Indicator [3]",
@@ -887,7 +1139,10 @@
             22,
             80,
             443
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
     },
     {
         "name": "Brute Force Indicator [4]",
@@ -897,7 +1152,10 @@
             22,
             80,
             443
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
     },
     {
         "name": "Nmap Service Scan",
@@ -908,7 +1166,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0010-4c00-9a01-soc0000000010"
     },
     {
         "name": "Network Service Discovery [1]",
@@ -919,7 +1180,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0010-4c00-9a01-soc0000000010"
     },
     {
         "name": "FTP Bounce Attack",
@@ -930,7 +1194,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0010-4c00-9a01-soc0000000010"
     },
     {
         "name": "Network Service Discovery [3]",
@@ -941,7 +1208,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0010-4c00-9a01-soc0000000010"
     },
     {
         "name": "Automated SQL Scanner (sqlmap)",
@@ -950,7 +1220,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
     },
     {
         "name": "Nikto Web Scanner",
@@ -959,7 +1232,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
     },
     {
         "name": "Burp Suite Scanner",
@@ -968,7 +1244,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
     },
     {
         "name": "Automated Scanner Payload Signature [3]",
@@ -977,7 +1256,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
     },
     {
         "name": "Automated Scanner Payload Signature [4]",
@@ -986,7 +1268,10 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
     },
     {
         "name": "Automated Scanner Payload Signature [5]",
@@ -995,6 +1280,189 @@
             80,
             443,
             8080
-        ]
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
+    },
+    {
+        "name": "Telnet IoT Default Credential [0]",
+        "pattern": "xc3511",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [1]",
+        "pattern": "vizxv",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [2]",
+        "pattern": "7ujMko0admin",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [3]",
+        "pattern": "7ujMko0vizxv",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [4]",
+        "pattern": "Zte521",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [5]",
+        "pattern": "hi3518",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [6]",
+        "pattern": "jvbzd",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet Botnet Shell Command [0]",
+        "pattern": "/bin/busybox",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0016-4c00-9a01-soc0000000016"
+    },
+    {
+        "name": "Telnet Botnet Shell Command [1]",
+        "pattern": "busybox wget",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0016-4c00-9a01-soc0000000016"
+    },
+    {
+        "name": "Telnet Botnet Shell Command [2]",
+        "pattern": "busybox tftp",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0016-4c00-9a01-soc0000000016"
+    },
+    {
+        "name": "RDP Scanner Cookie [0]",
+        "pattern": "mstshash=nmap",
+        "ports": [
+            3389
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0017-4c00-9a01-soc0000000017"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [0]",
+        "pattern": "gobuster/3.",
+        "ports": [
+            80,
+            443,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [1]",
+        "pattern": "Fuzz Faster U Fool",
+        "ports": [
+            80,
+            443,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [2]",
+        "pattern": "zgrab/0.",
+        "ports": [
+            80,
+            443,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [3]",
+        "pattern": "CensysInspect/1.",
+        "ports": [
+            80,
+            443,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [4]",
+        "pattern": "l9explore/1.",
+        "ports": [
+            80,
+            443,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
     }
 ]

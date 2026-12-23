@@ -73,6 +73,7 @@ def test_emit_failure_is_swallowed_and_warned_once(monkeypatch, capsys):
     rule = {"name": "x", "pattern": "y", "ports": [80]}
     for _ in range(5):
         siem.emit_detection(rule=rule, src_ip="192.0.2.1", dst_port=80)
+    assert siem.flush()
 
     assert len(calls) == 5, "every call is still attempted"
     assert capsys.readouterr().out.count("[siem]") == 1, "warned exactly once"
@@ -129,6 +130,7 @@ def test_hook_receives_the_full_rule_not_just_its_name(monkeypatch):
     siem.emit_detection(rule=rule, src_ip="198.51.100.9", dst_port=80,
                         payload="GET /?q=1 UNION SELECT 1", blocked=True,
                         response_time_s=0.0012)
+    assert siem.flush()
 
     assert captured["rule"]["pattern"] == "UNION"
     assert captured["payload"].startswith("GET /?q=1 UNION")
@@ -186,6 +188,7 @@ def test_socket_is_preferred_over_the_import_hook(monkeypatch):
             src_ip="198.51.100.23", dst_port=80,
             payload="GET /s?q=1 union select 1", blocked=True, response_time_s=0.001,
         )
+        assert siem.flush()
         thread.join(timeout=2)
     finally:
         siem.reset()
@@ -240,5 +243,35 @@ def test_payload_is_bounded_before_it_reaches_the_socket(monkeypatch):
     monkeypatch.setattr(siem, "_checked", True)
     siem.emit_detection(rule={"name": "x", "pattern": "y", "ports": [80]},
                         src_ip="1.2.3.4", dst_port=80, payload="A" * 10_000)
+    assert siem.flush()
     assert len(captured[0]["payload"]) == 2048
     siem.reset()
+
+
+def test_a_stalled_collector_does_not_slow_detection(monkeypatch):
+    """Delivery used to run on the inspection worker, so a collector that
+    stopped reading cost every detection the 0.25s send timeout."""
+    import threading
+    release = threading.Event()
+
+    class StalledClient:
+        def send(self, message):
+            release.wait(5)
+            return False
+
+        def close(self):
+            pass
+
+    monkeypatch.delenv("IPS_SIEM_EMIT", raising=False)
+    siem.reset()
+    monkeypatch.setattr(siem, "_client", StalledClient())
+    monkeypatch.setattr(siem, "_checked", True)
+    rule = {"name": "x", "pattern": "y", "ports": [80]}
+    import time
+    started = time.monotonic()
+    for _ in range(siem.EMIT_QUEUE_MAXSIZE + 50):
+        siem.emit_detection(rule=rule, src_ip="192.0.2.1", dst_port=80)
+    elapsed = time.monotonic() - started
+    release.set()
+    assert elapsed < 1.0, f"emit blocked the caller for {elapsed:.2f}s"
+    assert siem.dropped >= 49, "overflow is counted, not silently lost"

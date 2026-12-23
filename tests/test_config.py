@@ -67,7 +67,7 @@ def test_monitored_ports_cover_every_rule_port():
 
 def test_build_bpf_filter_lists_each_port():
     expr = config.build_bpf_filter([80, 443])
-    assert expr == "(tcp or udp) and (port 80 or port 443)"
+    assert expr == "(tcp or udp) and (dst port 80 or dst port 443)"
 
 
 def test_build_bpf_filter_empty_ports_returns_empty_string():
@@ -79,7 +79,8 @@ def test_build_bpf_filter_empty_ports_returns_empty_string():
 # ---------------------------------------------------------------------------
 
 _CONFIG_ENV = ("IPS_INTERFACE", "IPS_MODE", "IPS_ALLOWED_IPS",
-               "IPS_CONFIRM_BLOCK")
+               "IPS_CONFIRM_BLOCK", "IPS_NUM_WORKERS", "IPS_QUEUE_MAXSIZE",
+               "IPS_HEARTBEAT_SECONDS", "IPS_FIREWALL", "SSH_CLIENT")
 
 
 @pytest.fixture
@@ -492,3 +493,63 @@ def test_the_compile_check_actually_detects_a_bad_filter():
         pytest.skip("no libpcap bindings available")
     with pytest.raises(Exception):
         compile_filter("port notanumber", linktype=1)
+
+
+def test_a_cidr_allowlist_entry_covers_its_network(reload_config):
+    """It was an exact string match, so a network entry protected nothing."""
+    config = reload_config(IPS_ALLOWED_IPS="198.51.100.0/24, 192.0.2.7")
+    assert config.is_allowed("198.51.100.200")
+    assert config.is_allowed("192.0.2.7")
+    assert not config.is_allowed("192.0.2.8")
+    assert not config.is_allowed("203.0.113.1")
+    assert config.is_allowed("127.0.0.5"), "all of loopback, not one address"
+    assert config.is_allowed("::1")
+
+
+def test_a_malformed_allowlist_entry_refuses_to_start(reload_config):
+    with pytest.raises(ValueError, match="IPS_ALLOWED_IPS"):
+        reload_config(IPS_ALLOWED_IPS="198.51.100.0/24,gateway")
+
+
+@pytest.mark.parametrize("env", [
+    {"IPS_NUM_WORKERS": "0"},
+    {"IPS_QUEUE_MAXSIZE": "0"},
+    {"IPS_HEARTBEAT_SECONDS": "-1"},
+    {"IPS_HEARTBEAT_SECONDS": "nan"},
+    {"IPS_NUM_WORKERS": "two"},
+])
+def test_settings_that_would_silently_disable_detection_are_refused(reload_config, env):
+    """0 workers inspected nothing; a 0 maxsize made the queue unbounded."""
+    with pytest.raises(ValueError):
+        reload_config(**env)
+
+
+def test_default_mode_is_alert(reload_config):
+    """The documented default. It was `block`."""
+    assert reload_config().MODE == "alert"
+
+
+def test_ipset_is_the_default_backend(reload_config):
+    assert reload_config().FIREWALL_BACKEND == "ipset"
+
+
+def test_live_block_mode_needs_an_operator_allowlist(reload_config):
+    config = reload_config(IPS_INTERFACE="eth0", IPS_MODE="block")
+    assert config.BLOCK_WITHOUT_ALLOWLIST is True
+    config = reload_config(IPS_INTERFACE="eth0", IPS_MODE="block",
+                           IPS_ALLOWED_IPS="198.51.100.7")
+    assert config.BLOCK_WITHOUT_ALLOWLIST is False
+    assert reload_config(IPS_INTERFACE="lo", IPS_MODE="block").BLOCK_WITHOUT_ALLOWLIST is False
+
+
+def test_the_ssh_peer_is_always_allowlisted(reload_config):
+    config = reload_config(SSH_CLIENT="198.51.100.9 51234 2222")
+    assert config.is_allowed("198.51.100.9")
+    assert reload_config(SSH_CLIENT="garbage").SSH_PEER_IPS == set()
+
+
+def test_iptables_block_mode_on_a_live_interface_is_uncapped(reload_config):
+    config = reload_config(IPS_INTERFACE="eth0", IPS_MODE="block", IPS_FIREWALL="iptables")
+    assert config.UNCAPPED_LIVE_BLOCKING is (config._PLATFORM != "nt")
+    config = reload_config(IPS_INTERFACE="eth0", IPS_MODE="block", IPS_FIREWALL="ipset")
+    assert config.UNCAPPED_LIVE_BLOCKING is False

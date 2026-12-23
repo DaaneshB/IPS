@@ -34,6 +34,11 @@ This repo is the signature-based intrusion prevention sensor in a three-repo SOC
    path and needs a measurement, not an opinion.
 5. `threshold_tracker.should_block()` advances a sliding window — call it once
    per detection and reuse the result.
+6. **`ipsd/` (Rust) is held to the Python sensor, not the other way round.**
+   A change to extraction, decoding, matching or `IPS_*` parsing lands in
+   both, and `tests/test_rust_parity.py` (needs `cargo build --release` in
+   `ipsd/`) must pass. After `rules.json` changes, regenerate
+   `ipsd/tests/vectors.json` with `python -m tools.export_matcher_vectors`.
 
 ## Safe data
 
@@ -44,7 +49,9 @@ real capture or real credentials.
 ## Commands
 
 ```bash
-IPS_SIEM_EMIT=0 pytest    # 76 passed
+IPS_SIEM_EMIT=0 pytest                      # the Python suite (parity tests skip without ipsd)
+(cd ipsd && cargo test --release && cargo build --release)
+python -m tools.export_matcher_vectors --check
 ```
 
 ---

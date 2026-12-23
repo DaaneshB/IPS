@@ -1,5 +1,7 @@
 
+import ipaddress
 import json
+import math
 import os
 
 # Npcap exposes loopback capture as a device name, not as a listed adapter.
@@ -168,7 +170,7 @@ BLOCKED_IPS = set()
 #
 # Start in "alert" and watch what it would have blocked before switching.
 _MODE_CHOICES = ("block", "alert")
-MODE = os.environ.get("IPS_MODE", "block").strip().lower()
+MODE = os.environ.get("IPS_MODE", "alert").strip().lower()
 if MODE not in _MODE_CHOICES:
     raise ValueError(
         f"IPS_MODE={MODE!r} is not one of {_MODE_CHOICES}. "
@@ -204,11 +206,71 @@ THRESHOLD_WINDOW_SECONDS = 60
 #: a loopback capture it is the *most likely* source address to trip a rule.
 _NEVER_BLOCK = {"127.0.0.1", "::1", "localhost"}
 
-ALLOWED_IPS = _NEVER_BLOCK | {
+#: The operator's addresses, as named in IPS_ALLOWED_IPS.
+OPERATOR_ALLOWED_IPS = {
     entry.strip()
     for entry in os.environ.get("IPS_ALLOWED_IPS", "").split(",")
     if entry.strip()
 }
+
+
+def _ssh_peer() -> set:
+    """The address of the SSH session this sensor was started from, if any.
+
+    Starting the IPS over SSH and then being firewalled off by it is the most
+    likely way to lose a remote box, so that address is allowlisted when
+    `SSH_CLIENT` is set. sudo and systemd drop it, which is why block mode on
+    a live interface also requires IPS_ALLOWED_IPS.
+    `SSH_CLIENT` is "<peer ip> <peer port> <local port>".
+    """
+    raw = os.environ.get("SSH_CLIENT", "").split()
+    if not raw:
+        return set()
+    try:
+        return {str(ipaddress.ip_address(raw[0]))}
+    except ValueError:
+        return set()
+
+
+SSH_PEER_IPS = _ssh_peer()
+
+ALLOWED_IPS = _NEVER_BLOCK | OPERATOR_ALLOWED_IPS | SSH_PEER_IPS
+
+
+def _allowed_networks(entries) -> list:
+    """Every allowlist entry as a network; a bare address is a /32 or /128.
+
+    Membership used to be `src_ip in ALLOWED_IPS`, an exact string match, so
+    `IPS_ALLOWED_IPS=198.51.100.0/24` protected nothing -- the entry was
+    accepted, printed in the startup banner, and never matched an address.
+    An entry that is not an address or network now refuses to start rather
+    than silently protecting nothing.
+    """
+    nets = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")]
+    for entry in entries:
+        if entry == "localhost":
+            continue
+        try:
+            nets.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            raise ValueError(
+                f"IPS_ALLOWED_IPS entry {entry!r} is not an IP address or "
+                f"CIDR network. Refusing to start with an allowlist that "
+                f"would not protect what it names."
+            ) from None
+    return nets
+
+
+ALLOWED_NETS = _allowed_networks(ALLOWED_IPS)
+
+
+def is_allowed(ip: str) -> bool:
+    """True when `ip` falls inside any allowlist entry."""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(address in net for net in ALLOWED_NETS)
 
 # Seconds between "still sniffing" heartbeat lines. 0 disables them.
 #
@@ -216,11 +278,104 @@ ALLOWED_IPS = _NEVER_BLOCK | {
 # produce identical output -- nothing. That is how `timeout: 0` survived for
 # so long: it printed a clean shutdown summary and no line in between ever
 # contradicted it. With a heartbeat, silence means something is wrong.
-HEARTBEAT_SECONDS = float(os.environ.get("IPS_HEARTBEAT_SECONDS", "10"))
+def _env_int(name: str, default: int, minimum: int) -> int:
+    """An integer setting, refused below `minimum` rather than misbehaving.
+
+    IPS_NUM_WORKERS=0 started no workers, so every packet was queued and
+    none inspected; IPS_QUEUE_MAXSIZE=0 made the "bounded" queue unbounded.
+    """
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not an integer") from None
+    if value < minimum:
+        raise ValueError(f"{name}={value} must be at least {minimum}")
+    return value
+
+
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, str(default))
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not a number") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name}={raw!r} must be a finite number >= 0")
+    return value
+
+
+HEARTBEAT_SECONDS = _env_seconds("IPS_HEARTBEAT_SECONDS", 10)
+
+# ipset backend only: seconds a block lasts, and the most addresses held.
+BLOCK_TIMEOUT_SECONDS = _env_int("IPS_BLOCK_TIMEOUT", 86400, minimum=1)
+BLOCK_MAX = _env_int("IPS_BLOCK_MAX", 65536, minimum=1)
+
+# Before blocking on Linux, ask conntrack whether the source ever completed a
+# TCP handshake with this host. The packet-level ACK check in the sniffer is
+# evidence; a conntrack entry past SYN is proof a spoofer cannot forge.
+#   auto  check when `conntrack` is installed; warn once and skip if not
+#   on    refuse to block when the check cannot run
+#   off   do not check
+_CONNTRACK_CHOICES = ("auto", "on", "off")
+CONNTRACK_CHECK = os.environ.get("IPS_CONNTRACK_CHECK", "auto").strip().lower()
+if CONNTRACK_CHECK not in _CONNTRACK_CHOICES:
+    raise ValueError(f"IPS_CONNTRACK_CHECK={CONNTRACK_CHECK!r} is not one of {_CONNTRACK_CHOICES}")
+
+# Match the percent-decoded payload as well as the raw bytes. On by default.
+#
+# Measured with the IPS matcher over the SIEM repo's samples/benign*.log and
+# the rule test vectors in socd/vectors.json (port 80):
+#   raw only:      benign.log 0.00%, benign-holdout.log 0.00%, 47/60 attack vectors
+#   raw + decoded: benign.log 0.00%, benign-holdout.log 3.44%, 58/60 attack vectors
+# The 3.44% is search queries and doc titles containing `javascript:`,
+# `union all select` and `<script` -- the same residual the SIEM's evaluator
+# already reports, because it decodes the same way. Raw-only scored 0% by
+# never seeing encoded requests at all, attacks included. IPS_DECODE_PAYLOADS=0
+# turns it off.
+DECODE_PAYLOADS = os.environ.get("IPS_DECODE_PAYLOADS", "1") != "0"
+
+# How a block is installed on Linux. Ignored on Windows (netsh).
+#
+#   iptables  one DROP rule per address, inserted at the top of INPUT
+#             (ip6tables for IPv6). Permanent until tools/unblock.py.
+#   ipset     one DROP rule matching a set; addresses go into the set with a
+#             timeout and the set has a size cap, so a spray of sources
+#             cannot grow the ruleset without bound and a false positive
+#             expires on its own. Needs the `ipset` package.
+#
+# ipset is the default: on an internet-facing box a backend whose rules never
+# expire and have no cap grows by thousands of permanent rules a day, and
+# every packet walks the chain. iptables stays available for loopback tests
+# and hosts without ipset; block mode on a live interface refuses it (see
+# UNCAPPED_LIVE_BLOCKING below).
+_FIREWALL_CHOICES = ("iptables", "ipset")
+FIREWALL_BACKEND = os.environ.get("IPS_FIREWALL", "ipset").strip().lower()
+if FIREWALL_BACKEND not in _FIREWALL_CHOICES:
+    raise ValueError(f"IPS_FIREWALL={FIREWALL_BACKEND!r} is not one of {_FIREWALL_CHOICES}")
+
+# Block mode on a live interface: settings that would let the IPS lock out
+# its operator or grow the firewall without bound. sniffer._preflight refuses
+# to start on either.
+#
+# No allowlist: the operator's own address is then blockable, and on a VPS
+# that is the address every admin session and SIEM pull comes from.
+BLOCK_WITHOUT_ALLOWLIST = (
+    MODE == "block"
+    and not is_loopback_interface(INTERFACE)
+    and not OPERATOR_ALLOWED_IPS
+)
+# iptables on Linux: one permanent rule per address, no timeout, no cap.
+UNCAPPED_LIVE_BLOCKING = (
+    MODE == "block"
+    and _PLATFORM != "nt"
+    and FIREWALL_BACKEND == "iptables"
+    and not is_loopback_interface(INTERFACE)
+)
 
 # Packet-inspection worker pool and bounded hand-off queue.
-NUM_WORKERS = int(os.environ.get("IPS_NUM_WORKERS", "2"))
-QUEUE_MAXSIZE = int(os.environ.get("IPS_QUEUE_MAXSIZE", "10000"))
+NUM_WORKERS = _env_int("IPS_NUM_WORKERS", 2, minimum=1)
+QUEUE_MAXSIZE = _env_int("IPS_QUEUE_MAXSIZE", 10000, minimum=1)
 
 # Performance configuration for packet inspection pipeline
 PACKET_PROCESSING_CONFIG = {
@@ -367,10 +522,16 @@ MONITORED_PORTS = sorted({port for rule in RULES for port in rule["ports"]})
 
 
 def build_bpf_filter(ports=MONITORED_PORTS):
-    """Return a libpcap filter expression limiting capture to monitored ports."""
+    """Return a libpcap filter expression limiting capture to monitored ports.
+
+    `dst port`, not `port`. With `port 80` the capture also took this host's
+    own replies (source port 80) and its outbound requests to remote web
+    servers, and a signature hit in either was attributed to this host's own
+    address. Only inbound requests carry an attacker's source.
+    """
     if not ports:
         return ""
-    port_expr = " or ".join(f"port {p}" for p in ports)
+    port_expr = " or ".join(f"dst port {p}" for p in ports)
     return f"(tcp or udp) and ({port_expr})"
 
 

@@ -5,6 +5,13 @@ __pycache__/
 .pytest_cache/
 
 # IPS runtime artifacts
+# Generated evaluation pcaps and events (`ips-eval build`); pinned by
+# docs/eval/MANIFEST.json, reproducible, so not committed.
+/eval-out/
+
+# Rust build output. ipsd/Cargo.lock is committed: ipsd is a binary, and
+# the lock file pins what the parity tests were run against.
+/ipsd/target/
 *.log
 *.db
 *.db-journal

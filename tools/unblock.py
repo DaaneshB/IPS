@@ -65,7 +65,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         for address in targets:
-            print("  " + " ".join(post_detection._unblock_command(address)))
+            for command in post_detection._unblock_commands(address):
+                print("  " + " ".join(command))
         return 0
 
     removed = absent = 0

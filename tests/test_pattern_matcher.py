@@ -154,3 +154,28 @@ def test_the_automaton_and_the_fallback_agree():
             disagreements.append((payload, (a or {}).get("name"),
                                   (n or {}).get("name")))
     assert not disagreements, f"{len(disagreements)} disagreement(s): {disagreements[:5]}"
+
+
+# --- all matches per packet ----------------------------------------------------
+
+def _rules_for_all_matches():
+    return [
+        {"name": "Traversal", "pattern": "../", "ports": [80], "action": "block"},
+        {"name": "Passwd", "pattern": "/etc/passwd", "ports": [80], "action": "alert"},
+        {"name": "Elsewhere", "pattern": "etc", "ports": [21]},
+    ]
+
+
+@pytest.mark.parametrize("use_ac", [True, False])
+def test_every_matching_rule_is_reported_once_in_payload_order(use_ac):
+    from Handling.matcher import AHOCORASICK_AVAILABLE, PatternMatcher
+    if use_ac and not AHOCORASICK_AVAILABLE:
+        pytest.skip("pyahocorasick not installed")
+    m = PatternMatcher(_rules_for_all_matches())
+    m.use_ahocorasick = use_ac and m.use_ahocorasick
+    rules, _ = m.find_all_matches("GET /../../etc/passwd/../ HTTP/1.1", 80)
+    # "../" ends first; each rule once even though "../" occurs three times;
+    # the port-21 rule is out of scope.
+    assert [r["name"] for r in rules] == ["Traversal", "Passwd"]
+    first, _ = m.find_matches("GET /../../etc/passwd/../ HTTP/1.1", 80)
+    assert first["name"] == "Traversal"

@@ -14,6 +14,11 @@ from Handling.post_detection import log_event, block_ip
 from Handling import siem
 from scapy.all import AsyncSniffer, IP, TCP, UDP, Raw
 
+try:  # A stub scapy (tests, the no-soc_core import check) may lack it.
+    from scapy.all import IPv6
+except ImportError:  # pragma: no cover
+    IPv6 = None
+
 if not AHOCORASICK_AVAILABLE:
     print("Warning: pyahocorasick not installed. Falling back to naive pattern matching.")
     print("Install with: pip install pyahocorasick")
@@ -24,10 +29,11 @@ threshold_tracker = ThresholdTracker()
 pattern_matcher = PatternMatcher(
     config.RULES,
     on_error=lambda msg: log_event(msg, event_type="ERROR"),
+    decode=config.DECODE_PAYLOADS,
 )
 
 # Worker queue for multi-threaded packet inspection
-_packet_queue: queue.Queue[Optional[tuple[str, str, int]]] = queue.Queue(maxsize=config.QUEUE_MAXSIZE)
+_packet_queue: queue.Queue[Optional[tuple[str, str, int, bool]]] = queue.Queue(maxsize=config.QUEUE_MAXSIZE)
 _NUM_WORKERS = config.NUM_WORKERS
 
 
@@ -35,47 +41,83 @@ def check_packet(payload: str, dst_port: int) -> tuple[Optional[dict], float]:
     return pattern_matcher.find_matches(payload, dst_port)
 
 
-def _process_packet(payload: str, src_ip: str, dst_port: int) -> None:
-    """Inspect a single decoded packet and trigger response if matched."""
-    matched_rule, detection_time = check_packet(payload, dst_port)
+def check_packet_all(payload: str, dst_port: int) -> tuple[list[dict], float]:
+    return pattern_matcher.find_all_matches(payload, dst_port)
+
+
+def _may_block(rules: list[dict]) -> bool:
+    """A rule compiled with `"action": "alert"` (an experimental Sigma rule,
+    or one set alert-only) never blocks. A rules.json from before the field
+    existed has no action key and keeps its old behaviour: block."""
+    return any(rule.get("action", "block") == "block" for rule in rules)
+
+
+def _process_packet(payload: str, src_ip: str, dst_port: int,
+                    blockable: bool = True,
+                    src_port: Optional[int] = None) -> None:
+    """Inspect a single decoded packet and trigger response if matched.
+
+    `blockable` is False for traffic whose source address proves nothing
+    (see `_source_is_proven`). Such a match is still logged and emitted; it
+    just never reaches the firewall or the block threshold.
+
+    Every matching rule is reported, but a packet is one event: one ALERT
+    line, one SIEM detection, one tick of the block threshold. Counting a
+    packet once per rule would let a payload that trips three rules cross
+    the threshold three times faster than one that trips a single rule.
+    """
+    matched, detection_time = check_packet_all(payload, dst_port)
     metrics.record_packet(detection_time)
 
-    if matched_rule:
-        log_event(
-            f"Detected {matched_rule['name']} from {src_ip}:{dst_port} in {detection_time*1000:.2f}ms",
-            event_type="ALERT",
-            src_ip=src_ip,
-            attack_type=matched_rule["name"],
-            port=dst_port,
-            response_time=detection_time,
-        )
+    if not matched:
+        return
 
-        if src_ip in config.ALLOWED_IPS:
-            # Allow-listed: still emit, as observed. Suppressing it entirely
-            # would make an allow-list entry indistinguishable from a
-            # detection gap when reviewing SIEM coverage.
-            siem.emit_detection(
-                rule=matched_rule, src_ip=src_ip, dst_port=dst_port,
-                payload=payload, blocked=False, response_time_s=detection_time,
-            )
-            return
+    primary = matched[0]
+    also = ""
+    if len(matched) > 1:
+        # In the message, not a new " | KEY:" field: the SIEM's log mapper
+        # parses known trailing fields and would stop at an unknown one.
+        also = " (also: " + "; ".join(r["name"] for r in matched[1:]) + ")"
+    log_event(
+        f"Detected {primary['name']}{also} from {src_ip}:{dst_port} in {detection_time*1000:.2f}ms",
+        event_type="ALERT",
+        src_ip=src_ip,
+        attack_type=primary["name"],
+        port=dst_port,
+        response_time=detection_time,
+    )
 
-        # Evaluated once and reused: should_block() advances the sliding
-        # window, so calling it a second time for the SIEM would double-count
-        # the hit and trip the threshold early.
-        will_block = config.MODE == "block" and threshold_tracker.should_block(src_ip)
-
-        if will_block:
-            block_ip(src_ip, attack_type=matched_rule["name"], port=dst_port, response_time=detection_time)
-
-        # Carries the block *decision*, not the firewall result -- block_ip()
-        # is asynchronous and the outcome isn't known yet. A failed block still
-        # surfaces: post_detection logs it as ERROR, which soc_core.mappers.ops
-        # turns into a block_failure on the sensor-health panel.
+    if config.is_allowed(src_ip):
+        # Allow-listed: still emit, as observed. Suppressing it entirely
+        # would make an allow-list entry indistinguishable from a
+        # detection gap when reviewing SIEM coverage.
         siem.emit_detection(
-            rule=matched_rule, src_ip=src_ip, dst_port=dst_port,
-            payload=payload, blocked=will_block, response_time_s=detection_time,
+            rule=primary, src_ip=src_ip, dst_port=dst_port,
+            payload=payload, blocked=False, response_time_s=detection_time,
+            also=matched[1:],
         )
+        return
+
+    # Evaluated once and reused: should_block() advances the sliding
+    # window, so calling it a second time for the SIEM would double-count
+    # the hit and trip the threshold early. Alert-only rules do not feed
+    # the threshold at all.
+    will_block = (config.MODE == "block" and blockable and _may_block(matched)
+                  and threshold_tracker.should_block(src_ip))
+
+    if will_block:
+        block_ip(src_ip, attack_type=primary["name"], port=dst_port,
+                 response_time=detection_time, src_port=src_port)
+
+    # Carries the block *decision*, not the firewall result -- block_ip()
+    # is asynchronous and the outcome isn't known yet. A failed block still
+    # surfaces: post_detection logs it as ERROR, which soc_core.mappers.ops
+    # turns into a block_failure on the sensor-health panel.
+    siem.emit_detection(
+        rule=primary, src_ip=src_ip, dst_port=dst_port,
+        payload=payload, blocked=will_block, response_time_s=detection_time,
+        also=matched[1:],
+    )
 
 
 def _worker() -> None:
@@ -92,35 +134,79 @@ def _worker() -> None:
             _packet_queue.task_done()
 
 
+def _source_is_proven(packet: Any) -> bool:
+    """Whether the packet's source address can be trusted enough to block.
+
+    Matching is per packet with no connection state, so a single forged
+    packet used to be enough: five bare SYNs carrying `union select` with a
+    spoofed source got that address firewalled -- an attacker could have the
+    operator's own IP, or the provider's resolver, blocked. A TCP segment
+    with ACK set and SYN clear belongs to a connection whose handshake
+    completed, which an off-path spoofer cannot do. UDP has no handshake, so
+    a UDP source is never proof.
+
+    An ACK flag is evidence, not proof -- a spoofer can set it on a packet
+    the kernel will then reset. The proof is in post_detection: on Linux the
+    blocker asks conntrack for a flow past the handshake before installing
+    anything (IPS_CONNTRACK_CHECK).
+    """
+    if not packet.haslayer(TCP):
+        return False
+    flags = int(packet[TCP].flags)
+    return bool(flags & 0x10) and not flags & 0x02
+
+
+def extract_packet(packet: Any) -> Optional[tuple[str, str, int, bool, int]]:
+    """The fields the sensor inspects, or None for a packet it skips.
+
+    Returns `(payload, src_ip, dst_port, blockable, src_port)`, the tuple the
+    workers
+    consume. Split out of `packet_callback` so the offline evaluator
+    (`tools/ips_eval.py`) replays pcaps through this exact extraction rather
+    than a copy of it.
+    """
+    if packet.haslayer(IP):
+        src_ip: str = packet[IP].src
+    elif IPv6 is not None and packet.haslayer(IPv6):
+        # Before this, IPv6 traffic was captured (libpcap's `tcp` matches
+        # both families) and then skipped without a word. Blocks go
+        # through ip6tables / the inet6 ipset (post_detection).
+        src_ip = packet[IPv6].src
+    else:
+        return None
+
+    if packet.haslayer(TCP):
+        dst_port = packet[TCP].dport
+        src_port = packet[TCP].sport
+    elif packet.haslayer(UDP):
+        dst_port = packet[UDP].dport
+        src_port = packet[UDP].sport
+    else:
+        return None
+
+    if not packet.haslayer(Raw):
+        return None
+    payload = packet[Raw].load.decode("utf-8", errors="ignore")
+    return payload, src_ip, dst_port, _source_is_proven(packet), src_port
+
+
 def packet_callback(packet: Any) -> None:
     """Scapy callback: extract fields and enqueue for worker threads."""
     try:
-        if not packet.haslayer(IP):
+        try:
+            item = extract_packet(packet)
+        except Exception as e:
+            metrics.record_packet()
+            log_event(f"Error decoding payload: {e}", event_type="ERROR")
+            return
+        if item is None:
             metrics.record_packet()
             return
-
-        if packet.haslayer(TCP):
-            dst_port = packet[TCP].dport
-        elif packet.haslayer(UDP):
-            dst_port = packet[UDP].dport
-        else:
+        try:
+            _packet_queue.put_nowait(item)
+        except queue.Full:
             metrics.record_packet()
-            return
-
-        src_ip: str = packet[IP].src
-
-        if packet.haslayer(Raw):
-            try:
-                payload = packet[Raw].load.decode("utf-8", errors="ignore")
-                _packet_queue.put_nowait((payload, src_ip, dst_port))
-            except queue.Full:
-                metrics.record_packet()
-                _note_drop()
-            except Exception as e:
-                metrics.record_packet()
-                log_event(f"Error decoding payload: {e}", event_type="ERROR", src_ip=src_ip)
-        else:
-            metrics.record_packet()
+            _note_drop()
 
     except Exception as e:
         log_event(f"Packet processing error: {e}", event_type="ERROR")
@@ -275,6 +361,35 @@ def _preflight() -> str | None:
             f"Anything already blocked:  python tools/unblock.py --list"
         )
 
+    if config.BLOCK_WITHOUT_ALLOWLIST:
+        return (
+            f"Refusing to start.\n"
+            f"\n"
+            f"  Mode 'block' on interface {config.INTERFACE!r} with an empty "
+            f"IPS_ALLOWED_IPS.\n"
+            f"\n"
+            f"Your own address would be blockable. A few forged packets "
+            f"carrying a\n"
+            f"signature are enough to firewall you off this machine.\n"
+            f"\n"
+            f"  IPS_ALLOWED_IPS=<your ip>,<gw>,<dns>"
+        )
+
+    if config.UNCAPPED_LIVE_BLOCKING:
+        return (
+            f"Refusing to start.\n"
+            f"\n"
+            f"  Mode 'block' with IPS_FIREWALL=iptables on interface "
+            f"{config.INTERFACE!r}.\n"
+            f"\n"
+            f"Each block would be a permanent INPUT rule with no timeout and "
+            f"no cap.\n"
+            f"On an internet-facing host that is thousands of rules a day.\n"
+            f"\n"
+            f"  IPS_FIREWALL=ipset   (apt install ipset; IPS_BLOCK_TIMEOUT, "
+            f"IPS_BLOCK_MAX)"
+        )
+
     # An interface whose name says loopback but which cannot carry captured
     # loopback traffic. Refusing beats binding to it and reporting silence:
     # on Windows this is the single most likely way to get a clean-looking
@@ -406,6 +521,8 @@ def start_sniffing() -> None:
             _packet_queue.put(None)
         for t in workers:
             t.join(timeout=2)
+        # Detections still queued for the SIEM go out before the summary.
+        siem.flush(timeout=2.0)
         stats = metrics.get_stats()
         _print_shutdown_summary(stats, captured=getattr(sniffer, "count", None))
         if failure is not None:

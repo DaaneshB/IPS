@@ -137,6 +137,96 @@ scan without it. **Live packet capture additionally needs
 they read logs and synthetic traffic rather than an interface.
 
 
+## Measuring detection (`ips-eval`)
+
+`ips-eval` replays a labelled pcap corpus through the sensor's own packet
+extraction and matcher, offline, and reports detection and false-positive
+counts with 95% intervals plus throughput. It forces alert mode, turns the
+SIEM hook off and logs to a temporary file, so it never touches the firewall.
+
+```powershell
+python tools/ips_eval.py baseline     # build the corpus, measure, write docs/EVAL_BASELINE.md
+python tools/ips_eval.py build --check
+```
+
+The corpus is built from the SIEM repository checked out beside this one
+(rule test vectors, `samples/benign*.log`) plus `rules.json`, into
+`eval-out/` (not committed). Every corpus is synthetic and the baseline says
+so next to each number. `docs/eval/MANIFEST.json` pins the inputs and the
+pcaps by SHA-256; when a rule or corpus changes, a test fails until the
+baseline is re-measured, so every detection change is reported against the
+previous numbers. [`docs/EVAL_BASELINE.md`](docs/EVAL_BASELINE.md) holds the
+current ones.
+
+`ips-eval run --pcap FILE` writes one JSON event per inspected packet and
+`ips-eval score` scores them; any sensor that writes that format can be
+measured the same way.
+
+
+## The Rust sensor (`ipsd/`)
+
+`ipsd/` is a Rust rewrite of the sensor, built beside the Python one and
+held to it by tests. It reads the same `IPS_*` variables, writes the same
+ALERT and BLOCK lines and SIEM messages, and makes the same block decisions
+(proven source, block-action rule, threshold, allowlist, conntrack check).
+It has not yet run on the VPS; until it has (plan Run 3), the Python sensor
+is the reference.
+
+```powershell
+cd ipsd
+cargo build --release                    # replay only: builds anywhere
+cargo build --release --features live    # + live capture: libpcap (Linux) or the Npcap SDK (Windows)
+cargo test --release
+cd ..
+.\ipsd\target\release\ipsd replay --pcap eval-out\attack-vectors.pcap --events - --log alerts.log
+.\ipsd\target\release\ipsd config --dump
+python tools/ips_eval.py run --engine ipsd --pcap eval-out\evasion.pcap
+```
+
+Live, on Linux (the honeypot VPS):
+
+```bash
+sudo IPS_INTERFACE=eth0 IPS_MODE=alert ./ipsd/target/release/ipsd run
+ipsd list                  # what this IPS has blocked
+ipsd unblock --all         # undo it
+```
+
+It does not need root. `ipsd/deploy/ipsd.service` runs it as its own user
+with only `CAP_NET_RAW` and `CAP_NET_ADMIN`; `ipsd/Dockerfile` does the
+same in a container (`docker build -f ipsd/Dockerfile -t ipsd .` from this
+directory; the run command is at the top of the file). Both start in alert
+mode and use the ipset backend.
+
+What is tested, and how:
+
+- `tests/test_rust_parity.py`: identical events to the Python sensor on
+  every rule and a set of edge packets, and identical configuration and
+  refusals for a table of environments. Skips when `ipsd` is not built.
+- `tests/test_ipsd_live.py`: against a real kernel, in throwaway network
+  namespaces -- capture, block (iptables and ipset), the next connection
+  dropped, `list`, `unblock`; alert mode installs nothing; conntrack-on
+  refuses without conntrack; a full queue drops and says so; and all of it
+  as an unprivileged user with the two capabilities. Needs Linux and root;
+  skips everywhere else, so it never touches a developer machine's
+  firewall.
+- `ips-eval baseline` replays every evaluation corpus through `ipsd` when it
+  is built and records whether the events matched.
+
+When `rules.json` changes, regenerate the matcher vectors with
+`python -m tools.export_matcher_vectors`.
+
+KNOWN LIMITATIONS: IPv6 blocking is implemented (ip6tables, the
+`ips-block6` set) but the namespace test skips it where the kernel has no
+IPv6, as the development container's did. Windows live capture builds
+against the Npcap SDK and has not been run; Windows blocking (netsh) is
+ported but untested. The systemd unit has not been run under systemd.
+
+KNOWN DIFFERENCE: the Python sensor inspects a payload only when scapy
+leaves it undissected (`Raw`). On a port where scapy has a dissector (DNS,
+SMB, NTP, ...) and the bytes parse as that protocol, Python skips it and
+`ipsd` inspects it. No port in `rules.json` is affected today.
+
+
 ## Running it
 
 Install once, then it runs from anywhere:
@@ -177,7 +267,7 @@ against logs and synthetic traffic.
 ### Read this before the first live run
 
 In `block` mode a detection installs a real firewall rule: `netsh advfirewall`
-on Windows, `iptables -A INPUT -s <ip> -j DROP` elsewhere. **The Windows rule
+on Windows; elsewhere the address joins an `ipset` behind one DROP rule, inserted first so it lands ahead of ufw's ACCEPT rules. **The Windows rule
 persists across reboots.** A false positive on your own default gateway or
 DNS resolver will cut the machine's connectivity, and it will stay cut.
 
@@ -198,6 +288,25 @@ inconvenient way.
 
 Watch what it *would* have blocked for a while. Only then switch
 `IPS_MODE=block`.
+
+### Blocking on Linux (the honeypot VPS)
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `IPS_ALLOWED_IPS` | loopback | Addresses or CIDR networks never blocked (`203.0.113.7,198.51.100.0/24`). A malformed entry refuses to start. |
+| `IPS_FIREWALL` | `ipset` | `iptables`: one DROP rule per address (`ip6tables` for IPv6), permanent until `tools/unblock.py`. `ipset`: addresses go into the `ips-block` / `ips-block6` sets behind one DROP rule each, expire after `IPS_BLOCK_TIMEOUT` seconds (86400) and are capped at `IPS_BLOCK_MAX` (65536). Needs the `ipset` package. |
+| `IPS_CONNTRACK_CHECK` | `auto` | Before blocking, ask conntrack whether the source completed a TCP handshake with this host. `auto` checks when `conntrack` is installed, `on` refuses to block without it, `off` skips it. |
+| `IPS_DECODE_PAYLOADS` | `1` | Also match the payload percent-decoded once, as the SIEM does. `0` matches raw bytes only. |
+
+Only a TCP segment from a completed handshake (ACK set, SYN clear) can lead
+to a block; a match on a bare SYN or on UDP is logged and sent to the SIEM
+but never blocked, because its source address proves nothing. With the
+conntrack check on top, a spoofed source cannot get an address blocked.
+
+On the VPS: `apt install conntrack ipset`, put your admin IP in
+`IPS_ALLOWED_IPS`, and keep the default `IPS_FIREWALL=ipset` so a source spray
+cannot grow the ruleset without bound; block mode refuses the uncapped
+iptables backend on a live interface.
 
 ### Finding the interface name
 
