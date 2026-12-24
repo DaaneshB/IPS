@@ -535,6 +535,10 @@ def start_sniffing() -> None:
             t.join(timeout=2)
         # Detections still queued for the SIEM go out before the summary.
         siem.flush(timeout=2.0)
+        unsent = siem.unsent()
+        if unsent:
+            print(f"[siem] {unsent} detection(s) were not sent to the "
+                  f"SIEM. ips_events.log has them.")
         stats = metrics.get_stats()
         _print_shutdown_summary(stats, captured=getattr(sniffer, "count", None))
         if failure is not None:

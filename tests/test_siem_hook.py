@@ -17,7 +17,10 @@ from Handling import siem
 
 
 @pytest.fixture(autouse=True)
-def _clean_hook():
+def _clean_hook(monkeypatch):
+    # The hook on, and never a collector that happens to run on this machine.
+    monkeypatch.delenv("IPS_SIEM_EMIT", raising=False)
+    monkeypatch.setenv("SOC_INGEST_PORT", "1")
     siem.reset()
     yield
     siem.reset()
@@ -68,7 +71,6 @@ def test_emit_failure_is_swallowed_and_warned_once(monkeypatch, capsys):
 
     siem.reset()
     monkeypatch.setattr(siem, "_emit_fn", boom)
-    monkeypatch.setattr(siem, "_checked", True)
 
     rule = {"name": "x", "pattern": "y", "ports": [80]}
     for _ in range(5):
@@ -88,6 +90,7 @@ def test_import_is_attempted_only_once(monkeypatch):
     for _ in range(10):
         siem.emit_detection(rule={"name": "x", "pattern": "y", "ports": [80]},
                             src_ip="192.0.2.1", dst_port=80)
+    assert siem.flush()
     assert len(attempts) == 1
 
 
@@ -124,7 +127,6 @@ def test_hook_receives_the_full_rule_not_just_its_name(monkeypatch):
     captured = {}
     siem.reset()
     monkeypatch.setattr(siem, "_emit_fn", lambda **kw: captured.update(kw))
-    monkeypatch.setattr(siem, "_checked", True)
 
     rule = {"name": "SQL Injection (Union Based)", "pattern": "UNION", "ports": [80]}
     siem.emit_detection(rule=rule, src_ip="198.51.100.9", dst_port=80,
@@ -232,6 +234,9 @@ def test_payload_is_bounded_before_it_reaches_the_socket(monkeypatch):
     siem.reset()
 
     class FakeClient:
+        def connected(self):
+            return True
+
         def send(self, message):
             captured.append(message)
             return True
@@ -240,7 +245,6 @@ def test_payload_is_bounded_before_it_reaches_the_socket(monkeypatch):
             pass
 
     monkeypatch.setattr(siem, "_client", FakeClient())
-    monkeypatch.setattr(siem, "_checked", True)
     siem.emit_detection(rule={"name": "x", "pattern": "y", "ports": [80]},
                         src_ip="1.2.3.4", dst_port=80, payload="A" * 10_000)
     assert siem.flush()
@@ -255,6 +259,9 @@ def test_a_stalled_collector_does_not_slow_detection(monkeypatch):
     release = threading.Event()
 
     class StalledClient:
+        def connected(self):
+            return True
+
         def send(self, message):
             release.wait(5)
             return False
@@ -265,7 +272,6 @@ def test_a_stalled_collector_does_not_slow_detection(monkeypatch):
     monkeypatch.delenv("IPS_SIEM_EMIT", raising=False)
     siem.reset()
     monkeypatch.setattr(siem, "_client", StalledClient())
-    monkeypatch.setattr(siem, "_checked", True)
     rule = {"name": "x", "pattern": "y", "ports": [80]}
     import time
     started = time.monotonic()
@@ -275,3 +281,268 @@ def test_a_stalled_collector_does_not_slow_detection(monkeypatch):
     release.set()
     assert elapsed < 1.0, f"emit blocked the caller for {elapsed:.2f}s"
     assert siem.dropped >= 49, "overflow is counted, not silently lost"
+
+
+class Collector:
+    """A collector on a port of its own that can stop, start and hang up."""
+
+    def __init__(self, port=0):
+        import socket as sk
+
+        self.received = []
+        self.connections = []
+        self.server = sk.socket(sk.AF_INET, sk.SOCK_STREAM)
+        if os.name != "nt":  # there it would let two servers share the port
+            self.server.setsockopt(sk.SOL_SOCKET, sk.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", port))
+        self.port = self.server.getsockname()[1]
+
+    def start(self, refuse=False):
+        import threading
+
+        self.server.listen()
+        threading.Thread(target=self._accept, args=(refuse,), daemon=True).start()
+        return self
+
+    def _accept(self, refuse):
+        import threading
+
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            self.connections.append(conn)
+            if refuse:
+                conn.close()
+            else:
+                threading.Thread(target=self._read, args=(conn,), daemon=True).start()
+
+    def _read(self, conn):
+        import json
+
+        try:
+            for line in conn.makefile("rb"):
+                message = json.loads(line)
+                if message["kind"] != "hello":
+                    self.received.append(message["rule"]["name"])
+        except OSError:
+            pass
+
+    def hang_up(self):
+        import socket as sk
+
+        for conn in self.connections:
+            try:
+                conn.shutdown(sk.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def close(self):
+        import socket as sk
+
+        self.hang_up()
+        try:
+            self.server.shutdown(sk.SHUT_RDWR)  # Linux: ends the waiting accept
+        except OSError:
+            pass
+        self.server.close()
+
+
+def _wait_until(condition, timeout=5.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return condition()
+
+
+def _emit(name):
+    siem.emit_detection(rule={"name": name, "pattern": "p", "ports": [80]},
+                        src_ip="192.0.2.1", dst_port=80)
+    assert siem.flush()
+
+
+def _use(monkeypatch, port):
+    monkeypatch.delenv("IPS_SIEM_EMIT", raising=False)
+    monkeypatch.setenv("SOC_INGEST_HOST", "127.0.0.1")
+    monkeypatch.setenv("SOC_INGEST_PORT", str(port))
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 0.05)
+    _block_soc_core(monkeypatch)
+    siem.reset()
+
+
+def test_a_collector_that_starts_after_the_sensor_is_found(monkeypatch):
+    """The first failed connection used to be the answer for the whole run."""
+    collector = Collector()  # bound, not listening: connections are refused
+    _use(monkeypatch, collector.port)
+    try:
+        _emit("before")
+        collector.start()
+        assert _wait_until(siem.enabled)
+        _emit("after")
+        assert _wait_until(lambda: collector.received == ["after"]), collector.received
+    finally:
+        siem.reset()
+        collector.close()
+
+
+def test_nothing_is_lost_when_the_collector_closes_the_connection(monkeypatch):
+    """A write to a closed connection succeeds once, and was lost."""
+    import select
+
+    collector = Collector().start()
+    _use(monkeypatch, collector.port)
+    try:
+        for i, name in enumerate(["one", "two", "three"]):
+            _emit(name)
+            assert _wait_until(lambda: len(collector.received) == i + 1), collector.received
+            # Seen on the socket itself: asking `siem` would let it notice.
+            sock = siem._client._sock
+            collector.hang_up()
+            assert select.select([sock], [], [], 5)[0]
+        assert siem.unsent() == 0
+    finally:
+        siem.reset()
+        collector.close()
+
+
+def test_a_burst_waits_for_the_next_try(monkeypatch):
+    """Dropped, it would cost everything found in the second after a close."""
+    collector = Collector().start()
+    _use(monkeypatch, collector.port)
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 0.5)
+    try:
+        _emit("0")
+        assert _wait_until(lambda: collector.received)
+        collector.hang_up()
+        for i in range(1, 200):
+            siem.emit_detection(rule={"name": str(i), "pattern": "p", "ports": [80]},
+                                src_ip="192.0.2.1", dst_port=80)
+        assert siem.flush(5)
+        assert _wait_until(lambda: len(collector.received) == 200), len(collector.received)
+        assert siem.unsent() == 0
+    finally:
+        siem.reset()
+        collector.close()
+
+
+def test_the_import_hook_is_not_used_once_a_collector_was_reached(monkeypatch):
+    """Two stores would each have a part of the detections."""
+    calls = []
+    collector = Collector().start()
+    _use(monkeypatch, collector.port)
+    monkeypatch.setattr(siem, "_emit_fn", lambda **kw: calls.append(kw))
+    try:
+        _emit("one")
+        assert _wait_until(lambda: collector.received == ["one"])
+        collector.close()
+        _emit("two")
+        assert calls == []
+        assert siem.undelivered == 1
+    finally:
+        siem.reset()
+        collector.close()
+
+
+@pytest.mark.parametrize("port", ["514O", "0", "99999"])
+def test_a_mistyped_port_is_said_and_not_worked_around(monkeypatch, capsys, port):
+    calls = []
+    monkeypatch.setenv("SOC_INGEST_PORT", port)
+    monkeypatch.setattr(siem, "_emit_fn", lambda **kw: calls.append(kw))
+    for _ in range(3):
+        _emit("x")
+    assert calls == []
+    assert siem.unsent() == 3
+    assert capsys.readouterr().out.count("SOC_INGEST_PORT") == 1
+
+
+def test_a_collector_that_stays_away_costs_one_wait_and_every_loss_is_counted(monkeypatch):
+    import time
+
+    collector = Collector().start()
+    _use(monkeypatch, collector.port)
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 0.5)
+    try:
+        _emit("0")
+        assert _wait_until(lambda: collector.received)
+        collector.close()
+        started = time.monotonic()
+        for i in range(20):
+            siem.emit_detection(rule={"name": str(i), "pattern": "p", "ports": [80]},
+                                src_ip="192.0.2.1", dst_port=80)
+        assert siem.flush(8)
+        assert time.monotonic() - started < 4  # 20 waits would be 10 s
+        assert siem.unsent() == 20
+        siem.dropped += 1  # a full queue counts too
+        assert siem.unsent() == 21
+    finally:
+        siem.reset()
+        collector.close()
+
+
+def test_a_slow_connect_does_not_make_the_next_wait_longer(monkeypatch):
+    import time
+
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 0.1)
+    monkeypatch.setattr(siem._SocketClient, "connect",
+                        lambda self: time.sleep(0.2) or True)
+    assert siem._resolve() is siem._client is not None
+    assert siem._next_try - time.monotonic() < 0.5  # not 10 times 0.2 s
+
+
+@pytest.mark.parametrize("fails, lost", [(1, 0), (2, 1)])
+def test_a_failed_write_is_tried_once_more(monkeypatch, fails, lost):
+    results = [False] * fails + [True]
+
+    class Client:
+        def connected(self):
+            return True
+
+        def send(self, message):
+            return results.pop(0)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(siem, "_client", Client())
+    _emit("x")
+    assert siem.unsent() == lost
+
+
+def test_a_closed_stdout_does_not_reach_the_sensor(monkeypatch):
+    def broken(*args, **kwargs):
+        raise BrokenPipeError
+
+    monkeypatch.setenv("SOC_INGEST_PORT", "none")
+    monkeypatch.setattr("builtins.print", broken)
+    _emit("x")
+    assert siem.unsent() == 1
+
+
+def test_a_collector_that_refuses_is_counted_and_said_once(monkeypatch, capsys):
+    collector = Collector().start(refuse=True)
+    _use(monkeypatch, collector.port)
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 60)
+    monkeypatch.setattr(siem, "SETTLE_SECONDS", 5)
+    try:
+        for i in range(20):
+            _emit(str(i))
+        assert siem.undelivered == 20
+        assert len(collector.connections) == 1, "not one connection per detection"
+        assert capsys.readouterr().out.count("[siem]") == 1
+    finally:
+        siem.reset()
+        collector.close()
+
+
+def test_the_inspection_worker_never_connects(monkeypatch):
+    import threading
+
+    callers = []
+    monkeypatch.delenv("IPS_SIEM_EMIT", raising=False)
+    monkeypatch.setattr(siem, "_resolve",
+                        lambda: callers.append(threading.current_thread().name))
+    _emit("x")
+    assert callers == ["ips-siem-emit"]
