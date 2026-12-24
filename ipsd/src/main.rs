@@ -19,10 +19,12 @@
 //!       firewall, 2 stopped or silent for three minutes.
 //!
 //!   ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]
-//!       Run every packet of a capture through extraction and matching, as
-//!       the Python sensor would, and write what it found. Configuration is
+//!              [--no-reassembly]
+//!       Run every packet of a capture through extraction and matching,
+//!       following connections as `run` does, and write what it found. Configuration is
 //!       read from the same IPS_* variables. Replay never blocks: the
-//!       `blocked` field of every SIEM message is false.
+//!       `blocked` field of every SIEM message is false. --no-reassembly
+//!       looks at each packet alone, as the Python sensor does.
 //!
 //!   ipsd config --dump [--rules FILE]
 //!       Print the configuration the environment produces, as JSON, or
@@ -36,9 +38,13 @@ use chrono::{Local, TimeZone};
 use ips_core::config::Config;
 use ips_core::events::{alert_line, siem_message, EvalEvent};
 use ips_core::firewall::{self, Backend, SystemRunner};
+use ips_core::flows::{Handshakes, CAPS};
 use ips_core::health;
+use ips_core::inspect::Inspector;
 use ips_core::matcher::Matcher;
-use ips_core::packet::{extract, Link};
+use ips_core::packet::{parse, Extracted, Link};
+use ips_core::rules::Rule;
+use ips_core::stats::Stats;
 use pcap_file::pcap::PcapReader;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -48,7 +54,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
+pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE] [--no-reassembly]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
 
 pub(crate) fn parse_flags(
     args: &[String],
@@ -130,7 +136,7 @@ fn replay(args: &[String]) -> Result<ExitCode> {
     let flags = parse_flags(
         args,
         &["--pcap", "--rules", "--events", "--log", "--ndjson"],
-        &[],
+        &["--no-reassembly"],
     )?;
     let pcap = flags
         .get("--pcap")
@@ -152,22 +158,8 @@ fn replay(args: &[String]) -> Result<ExitCode> {
 
     let (mut packets, mut payloads, mut alerts) = (0u64, 0u64, 0u64);
     let (mut busy, mut matching) = (Duration::ZERO, Duration::ZERO);
-    while let Some(packet) = reader.next_packet() {
-        let packet =
-            packet.with_context(|| format!("{pcap}: unreadable packet after {packets}"))?;
-        packets += 1;
-        let t = Instant::now();
-        let Some(item) = extract(&packet.data, link) else {
-            busy += t.elapsed();
-            continue;
-        };
-        let m = Instant::now();
-        let matched = matcher.find_all(&item.payload, item.dst_port);
-        let done = Instant::now();
-        busy += done - t;
-        matching += done - m;
-        payloads += 1;
-
+    let mut emit = |at: Duration, item: &Extracted, hits: &[usize], seconds: f64| -> Result<()> {
+        let matched: Vec<&Rule> = hits.iter().map(|&i| &matcher.rules()[i]).collect();
         if let Some(out) = events.as_mut() {
             let event = EvalEvent {
                 blockable: item.blockable,
@@ -180,34 +172,65 @@ fn replay(args: &[String]) -> Result<ExitCode> {
             out.write_all(b"\n")?;
         }
         if matched.is_empty() {
-            continue;
+            return Ok(());
         }
         alerts += 1;
-        let seconds = (done - m).as_secs_f64();
+        let (src, port) = (&item.src_ip, item.dst_port);
         if let Some(out) = log.as_mut() {
-            writeln!(
-                out,
-                "{}",
-                alert_line(
-                    &stamp(packet.timestamp),
-                    &matched,
-                    &item.src_ip,
-                    item.dst_port,
-                    seconds
-                )
-            )?;
+            let line = alert_line(&stamp(at), &matched, src, port, seconds);
+            writeln!(out, "{line}")?;
         }
         if let Some(out) = ndjson.as_mut() {
-            let msg = siem_message(
-                &matched,
-                &item.src_ip,
-                item.dst_port,
-                Some(&item.payload),
-                false,
-                Some(seconds),
-            );
+            let text = Some(item.payload.as_str());
+            let msg = siem_message(&matched, src, port, text, false, Some(seconds));
             serde_json::to_writer(&mut *out, &msg)?;
             out.write_all(b"\n")?;
+        }
+        Ok(())
+    };
+
+    let alone = flags.contains_key("--no-reassembly");
+    let (mut shakes, mut insp) = (Handshakes::default(), Inspector::new(&matcher, CAPS));
+    let (stats, zero) = (Stats::default(), Instant::now());
+    let (mut first, mut last) = (None, Duration::ZERO);
+    while let Some(packet) = reader.next_packet() {
+        let packet =
+            packet.with_context(|| format!("{pcap}: unreadable packet after {packets}"))?;
+        packets += 1;
+        last = packet.timestamp;
+        // The capture's own clock, so that idle connections end as they did.
+        let now = zero + last.saturating_sub(*first.get_or_insert(last));
+        let t = Instant::now();
+        let Ok(mut p) = parse(&packet.data, link) else {
+            busy += t.elapsed();
+            continue;
+        };
+        // Which host sent a frame is not known here, and nothing is blocked.
+        let opening = shakes.note(&p, false).filter(|_| !alone);
+        if alone {
+            p.tcp = None;
+        }
+        let m = Instant::now();
+        let mut finished = Vec::new();
+        while insp.expire(now, &stats) {
+            finished.extend(insp.finished(&matcher));
+        }
+        let f = insp.packet(&matcher, &p, opening, now, &stats);
+        finished.extend(insp.finished(&matcher));
+        let done = Instant::now();
+        busy += done - t;
+        if !p.payload.is_empty() {
+            matching += done - m;
+            payloads += 1;
+            emit(last, &f.item_of(&p), &f.hits, (done - m).as_secs_f64())?;
+        }
+        for (key, f) in finished {
+            emit(last, &f.item(&key), &f.hits, 0.0)?;
+        }
+    }
+    while insp.expire(zero + last + CAPS.idle, &stats) {
+        for (key, f) in insp.finished(&matcher) {
+            emit(last, &f.item(&key), &f.hits, 0.0)?;
         }
     }
     for out in [&mut events, &mut log, &mut ndjson].into_iter().flatten() {

@@ -7,11 +7,9 @@
 //! then one line a minute says how many more there were. A different set of
 //! rules from the same source is a different key, so it is news.
 //!
-//! Two lanes, each with its own lines per second and its own memory: TCP with
-//! ACK set and SYN clear, and everything else. A UDP flood fills its own lane
-//! and not the other. It is not proof of a connection, though: a sender who
-//! forges ACK packets fills the first lane, and then a real attacker's lines
-//! can be missing until connections are tracked (plan step 4). What is
+//! Three lanes, each with its own lines per second and its own memory, by how
+//! sure the source is ([`Trust`]). A flood of forged packets fills the lane of
+//! its own kind, and the lines of a real attacker still come out. What is
 //! missing is counted in `untold`, and the health line warns.
 //!
 //! Only log lines are limited. The block threshold counts every hit.
@@ -23,7 +21,7 @@ pub const BURST: u32 = 10;
 pub const EVERY: Duration = Duration::from_secs(60);
 /// Lines a second for each lane: hits as they happen, and the lines about
 /// folded ones. Kept apart, or a flood would use up the second kind's share.
-/// Both lanes together: 200.
+/// The three lanes together: 300.
 pub const HITS_PER_SECOND: u32 = 60;
 pub const REPEATS_PER_SECOND: u32 = 40;
 /// Keys a lane remembers. One line each a minute fits in REPEATS_PER_SECOND.
@@ -31,6 +29,18 @@ pub const MAX_KEYS: usize = 2048;
 /// Keys one source may have before the rest share one. A client that mixes
 /// attacks at random could otherwise take the whole table.
 pub const MAX_KEYS_PER_SOURCE: usize = 32;
+
+/// How sure it is that the packet came from the address it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// UDP, or TCP without ACK: anyone can write any address.
+    None,
+    /// TCP with ACK set, but no handshake was seen: forged, or a connection
+    /// older than ipsd.
+    Ack,
+    /// It completed a handshake with this host (`flows`).
+    Handshake,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -85,7 +95,7 @@ struct Lane {
 }
 
 pub struct AlertGate {
-    lanes: [Lane; 2],
+    lanes: [Lane; 3],
     /// Hits with a line of their own.
     pub written: u64,
     pub repeat_lines: u64,
@@ -182,7 +192,7 @@ impl Lane {
 impl AlertGate {
     pub fn new(now: Instant) -> Self {
         AlertGate {
-            lanes: [Lane::new(now), Lane::new(now)],
+            lanes: [Lane::new(now), Lane::new(now), Lane::new(now)],
             written: 0,
             repeat_lines: 0,
             folded: 0,
@@ -190,17 +200,16 @@ impl AlertGate {
         }
     }
 
-    /// True: write this hit's own line. False: it is counted here. `proven`
-    /// is `Packet::blockable`.
+    /// True: write this hit's own line. False: it is counted here.
     pub fn check(
         &mut self,
         src: &str,
         port: u16,
         rules: &[usize],
-        proven: bool,
+        trust: Trust,
         now: Instant,
     ) -> bool {
-        let lane = &mut self.lanes[usize::from(proven)];
+        let lane = &mut self.lanes[trust as usize];
         let seen = lane.entry(src, port, rules, now);
         let fresh = seen.map_or(true, |s| s.written < BURST);
         let write = fresh && lane.hits.spend(now);
@@ -227,7 +236,7 @@ impl AlertGate {
         let out: Vec<Repeats> = self
             .lanes
             .iter_mut()
-            .rev() // the proven one first
+            .rev() // the surest first
             .flat_map(|l| l.flush(now, all))
             .collect();
         self.repeat_lines += out.len() as u64;
@@ -243,7 +252,7 @@ mod tests {
 
     fn hits(g: &mut AlertGate, src: &str, rule: usize, n: usize, t: Instant) -> usize {
         (0..n)
-            .filter(|_| g.check(src, 80, &[rule], false, t))
+            .filter(|_| g.check(src, 80, &[rule], Trust::None, t))
             .count()
     }
 
@@ -277,18 +286,23 @@ mod tests {
 
     #[test]
     fn a_long_spray_of_forged_sources_starves_nobody() {
+        starved(Trust::None, Trust::Ack);
+        starved(Trust::Ack, Trust::Handshake);
+    }
+
+    fn starved(forged: Trust, real: Trust) {
         let t = Instant::now();
         let mut g = AlertGate::new(t);
         let (mut told, mut lines) = (0, 0);
         for ms in 0..300_000u32 {
             let now = t + Duration::from_millis(ms.into());
-            let wrote = g.check(&format!("spray{ms}"), 80, &[1], false, now);
+            let wrote = g.check(&format!("spray{ms}"), 80, &[1], forged, now);
             told += u64::from(wrote);
             if ms % 1000 == 500 {
                 // Late in the second, when the spray has used its share.
-                let real = g.check("203.0.113.66", 80, &[2], true, now);
-                assert!(real || ms >= 10_000, "at {ms}");
-                lines += u64::from(real);
+                let wrote = g.check("203.0.113.66", 80, &[2], real, now);
+                assert!(wrote || ms >= 10_000, "at {ms}");
+                lines += u64::from(wrote);
                 for r in g.flush(now, false) {
                     told += r.count;
                     lines += u64::from(r.src == "203.0.113.66");
@@ -300,7 +314,7 @@ mod tests {
             told > 300 * 60,
             "lines about folded hits come out as well: {told}"
         );
-        assert!(g.lanes[0].keys.len() <= MAX_KEYS);
+        assert!(g.lanes[forged as usize].keys.len() <= MAX_KEYS);
         // One a second was real; every hit is written, folded or untold.
         assert!(g.untold > 0);
         g.flush(t + 1000 * S, true);
@@ -315,17 +329,18 @@ mod tests {
         let t = Instant::now();
         let mut g = AlertGate::new(t);
         for n in 0..5000 {
-            g.check("192.0.2.9", 80, &[n, n + 1], true, t);
+            g.check("192.0.2.9", 80, &[n, n + 1], Trust::Ack, t);
         }
         assert_eq!(g.lanes[1].keys.len(), MAX_KEYS_PER_SOURCE + 1);
         assert_eq!((g.written + g.folded, g.untold), (5000, 0));
         // The same rules in another order are the same thing.
         assert_eq!(
-            hits(&mut g, "192.0.2.8", 1, 1, t) + usize::from(g.check("a", 1, &[1, 2], false, t)),
+            hits(&mut g, "192.0.2.8", 1, 1, t)
+                + usize::from(g.check("a", 1, &[1, 2], Trust::None, t)),
             2
         );
         let before = g.lanes[0].keys.len();
-        g.check("a", 1, &[2, 1], false, t);
+        g.check("a", 1, &[2, 1], Trust::None, t);
         assert_eq!(g.lanes[0].keys.len(), before);
         assert!(g.flush(t, true).iter().any(|r| r.mixed && r.count > 4000));
     }

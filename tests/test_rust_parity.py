@@ -4,7 +4,8 @@ Skipped when ipsd is not built (`cargo build --release` in IPS/ipsd, or set
 IPSD_BIN). CI builds it first, so there the comparison always runs.
 
 Three contracts:
-  * replay: the same pcap gives the same events (src, ports, blockable, and
+  * replay, one packet at a time (`--no-reassembly`): the same pcap gives the
+    same events (src, ports, blockable, and
     every matching rule in order), over hand-made edge packets and every
     rule on every one of its ports;
   * config: the same IPS_* environment gives the same configuration, and
@@ -18,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -47,9 +49,10 @@ def _python_events(pcap: Path, out: Path, env: dict) -> list[dict]:
     return read_events(out)
 
 
-def _rust_events(pcap: Path, out: Path, env: dict) -> list[dict]:
+def _rust_events(pcap: Path, out: Path, env: dict, follow: bool = False) -> list[dict]:
+    """One packet at a time, as the Python sensor works, or as `ipsd run` does."""
     subprocess.run([str(IPSD), "replay", "--pcap", str(pcap), "--events", str(out),
-                    "--rules", str(RULES)], cwd=IPS_ROOT, env=env, check=True,
+                    "--rules", str(RULES), *([] if follow else ["--no-reassembly"])], cwd=IPS_ROOT, env=env, check=True,
                    capture_output=True)
     return read_events(out)
 
@@ -109,6 +112,34 @@ def test_replay_gives_the_same_events(tmp_path, decode):
         rs = _rust_events(pcap, tmp_path / "rs.jsonl", env)
         assert py, f"{pcap.name}: Python inspected nothing; the comparison would be empty"
         assert rs == py
+
+
+@needs_ipsd
+def test_following_connections_adds_only_what_is_split(tmp_path):
+    """Every rule on every port, whole and cut at each place in its keyword:
+    the same rules, and nothing extra for the whole ones."""
+    rules = json.loads(RULES.read_text(encoding="utf-8"))
+    whole = ec.items_from_rules(rules)
+    cut, uncut = [], []
+    for i, pattern in zip(whole, [r["pattern"] for r in rules for _ in r["ports"]]):
+        at = i.payload.index(pattern)
+        cut += [replace(i, splits=[k]) for k in range(at + 1, at + len(pattern))]
+        uncut += [i] * (len(pattern) - 1)
+    env = _clean_env(IPS_MODE="alert", IPS_SIEM_EMIT="0", IPS_LOG_FILE=str(tmp_path / "l"))
+    pcap, hits = tmp_path / "p.pcap", {}
+    ec.assign_addresses(whole)
+    ec.write_pcap(whole, pcap)
+    alone = _rust_events(pcap, tmp_path / "a.jsonl", env)
+    assert alone and _rust_events(pcap, tmp_path / "f.jsonl", env, follow=True) == alone
+    want = {e["src_port"]: set(e["rules"]) for e in alone}
+    ec.assign_addresses(cut)
+    ec.write_pcap(cut, pcap)
+    for e in _rust_events(pcap, tmp_path / "c.jsonl", env, follow=True):
+        if e["rules"]:
+            hits.setdefault(e["src_port"], []).append(set(e["rules"]))
+    for i, w in zip(cut, uncut):
+        got = hits.get(i.src_port, [])
+        assert got and set().union(*got) == want[w.src_port], (i.payload, i.splits, got)
 
 
 @needs_ipsd

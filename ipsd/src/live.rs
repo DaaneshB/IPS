@@ -370,6 +370,9 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         let msg = format!("Limited capture on this link: {why}");
         logger.event("WARNING", &msg, Fields::default());
     }
+    if !opened.origin.is_known() {
+        logger.info(capture::NO_PROOF);
+    }
     logger.info(&format!("Loaded {} attack signatures", cfg.rules.len()));
     logger.info(&format!(
         "Mode: {} | Threshold: {} hits in {}s | Workers: {workers}",
@@ -403,8 +406,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         last_unchecked: 0,
         save_failed: false,
     };
-    let sensor = Arc::new(Sensor::new(cfg, blocker, siem, logger.clone())?);
-    let mut running = capture::start(opened.cap, opened.link, sensor.clone(), workers, queue_max);
+    let mut sensor = Sensor::new(cfg, blocker, siem, logger.clone())?;
+    sensor.interface = interface.clone();
+    let sensor = Arc::new(sensor);
+    let mut running = capture::start(opened, sensor.clone(), workers, queue_max);
     let stop = running.stop.clone();
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {

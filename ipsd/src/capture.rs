@@ -6,15 +6,17 @@
 //! main thread reports the counters, checks that every thread is alive
 //! ([`Running::failure`]) and is where Ctrl+C lands.
 
-use crate::matcher::Scratch;
-use crate::packet::{parse, Link, Packet};
+use crate::flows::{Caps, Handshakes, Opening, CAPS};
+use crate::inspect::Inspector;
+use crate::origin::Origin;
+use crate::packet::{parse, Link, Packet, Skip, Tcp};
 use crate::sensor::Sensor;
 use crate::stats::{add, Stats};
 use std::mem::ManuallyDrop;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -65,6 +67,8 @@ struct Job {
     src_port: u16,
     dst_port: u16,
     blockable: bool,
+    tcp: Option<Tcp>,
+    opening: Option<Opening>,
     payload: Box<[u8]>,
 }
 
@@ -76,6 +80,7 @@ impl Job {
             src_port: self.src_port,
             dst_port: self.dst_port,
             blockable: self.blockable,
+            tcp: self.tcp,
             payload: &self.payload,
         }
     }
@@ -92,6 +97,8 @@ pub struct Running {
 pub struct Opened {
     pub cap: pcap::Capture<pcap::Active>,
     pub link: Link,
+    /// Which SYN-ACKs seen here are this host's.
+    pub origin: Origin,
     /// What the filter leaves out because this link would not take it.
     pub narrow: Option<String>,
 }
@@ -100,17 +107,46 @@ pub struct Opened {
 /// for those ports slip past it: later IP fragments (no port in them), IP
 /// packets with an extension or authentication header, and VLAN-tagged
 /// frames. The parser sorts them out and counts what it cannot inspect.
+/// Not among them either: the host's own SYN-ACKs, which prove a client
+/// (`flows::Handshakes`). By flags alone, because naming every port again
+/// makes a long filter; those to the host's own connections are harmless.
 /// Widest first; not every kind of link knows VLAN tags.
 pub fn wide_filters(bpf: &str) -> [String; 2] {
-    let one = format!(
-        "({bpf}) or (ip[6:2] & 0x1fff != 0) or (ip[9] = 51) or \
+    each_tag(&format!("({})", wide(bpf)))
+}
+
+/// The same without the SYN-ACKs that arrive. A neighbour can write one in
+/// this host's name, but only the kernel says which way a frame went. For
+/// Ethernet: a frame under 48 bytes has no TCP flags to read, and reading them
+/// would refuse it. Not `len >= 48`: libpcap 1.10 then gets the offsets behind
+/// a second VLAN tag wrong.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn wide_filters_own(bpf: &str) -> [String; 2] {
+    each_tag(&format!(
+        "(({}) and not (inbound and greater 48 and {SYN_ACK}))",
+        wide(bpf)
+    ))
+}
+
+const SYN_ACK: &str = "(tcp[13] & 0x12 = 0x12 or (ip6[6] = 6 and ip6[53] & 0x12 = 0x12))";
+
+fn wide(bpf: &str) -> String {
+    format!(
+        "({bpf}) or {SYN_ACK} or (ip[6:2] & 0x1fff != 0) or (ip[9] = 51) or \
          (ip6 and (ip6[6] = 0 or ip6[6] = 43 or ip6[6] = 44 or ip6[6] = 51 or ip6[6] = 60))"
-    );
+    )
+}
+
+fn each_tag(one: &str) -> [String; 2] {
     // Last, and nested for a second tag: each `vlan` moves the offsets of
     // everything after it.
-    let tagged = format!("{one} or (vlan and ({one} or (vlan and ({one}))))");
-    [tagged, one]
+    let tagged = format!("{one} or (vlan and ({one} or (vlan and {one})))");
+    [tagged, one.into()]
 }
+
+pub const NO_PROOF: &str =
+    "Handshakes cannot be seen for certain on this link: a block needs conntrack's word, \
+     and a source that resets its connections is only logged";
 
 const MAX_TAGGED_PORTS: usize = 100;
 
@@ -149,21 +185,39 @@ pub fn open(interface: &str, bpf: &str) -> Result<Opened, String> {
         .timeout(READ_TIMEOUT_MS)
         .open()
         .map_err(|e| e.to_string())?;
-    let mut narrow = None;
+    let (mut narrow, mut origin) = (None, Origin::Unknown);
     if !bpf.is_empty() {
-        let [tagged, one] = wide_filters(bpf);
-        // It names every port three times, and compiling it takes seconds
-        // from about 300 on. Only a very long IPS_EXTRA_PORTS gets there.
-        let tagged_ok = if bpf.matches("port").count() > MAX_TAGGED_PORTS {
-            Err("too many ports for that filter".to_string())
-        } else {
-            cap.filter(&tagged, true).map_err(|e| e.to_string())
-        };
-        if let Err(e) = tagged_ok {
-            narrow = Some(format!("VLAN-tagged frames are not seen ({e})"));
-            if let Err(e) = cap.filter(&one, true) {
+        let ports = bpf.matches("port").count();
+        let mut last = String::new();
+        let mut set = None;
+        for (i, filter) in wide_filters(bpf).into_iter().enumerate() {
+            // It names every port three times, and compiling it takes seconds
+            // from about 300 on. Only a very long IPS_EXTRA_PORTS gets there.
+            if i == 0 && ports > MAX_TAGGED_PORTS {
+                last = "too many ports for that filter".into();
+                continue;
+            }
+            match cap.filter(&filter, true) {
+                Ok(()) => {
+                    narrow = (i > 0).then(|| format!("VLAN-tagged frames are not seen ({last})"));
+                    set = Some(i);
+                    break;
+                }
+                Err(e) => last = e.to_string(),
+            }
+        }
+        match set {
+            Some(_) if interface == "lo" => origin = Origin::Loopback,
+            #[cfg(target_os = "linux")]
+            Some(i) if cap.get_datalink().0 == 1 => {
+                if let Some(since) = crate::origin::attach(&cap, &wide_filters_own(bpf)[i]) {
+                    origin = Origin::leaving(interface, since);
+                }
+            }
+            Some(_) => {}
+            None => {
                 narrow = Some(format!(
-                    "VLAN-tagged frames, later fragments and IPv6 extension headers are not seen ({e})"
+                    "VLAN-tagged frames, later fragments and IPv6 extension headers are not seen ({last})"
                 ));
                 cap.filter(bpf, true)
                     .map_err(|e| format!("the capture filter was rejected: {e}"))?;
@@ -175,19 +229,24 @@ pub fn open(interface: &str, bpf: &str) -> Result<Opened, String> {
     let dlt = cap.get_datalink().0;
     let link =
         Link::from_linktype(dlt).ok_or_else(|| format!("link type {dlt} is not supported"))?;
-    Ok(Opened { cap, link, narrow })
+    Ok(Opened {
+        cap,
+        link,
+        origin,
+        narrow,
+    })
 }
 
-pub fn start(
-    cap: pcap::Capture<pcap::Active>,
-    link: Link,
-    sensor: Arc<Sensor>,
-    workers: usize,
-    queue_max: usize,
-) -> Running {
+pub fn start(opened: Opened, sensor: Arc<Sensor>, workers: usize, queue_max: usize) -> Running {
     // Never closed, not even if its thread panics: the receive-only filter
     // (lockdown.rs) goes by descriptor number, and the next file opened would
     // get this number and be refused every write. The process is about to end.
+    let Opened {
+        cap,
+        link,
+        mut origin,
+        ..
+    } = opened;
     let mut cap = ManuallyDrop::new(cap);
     let stop = Arc::new(AtomicBool::new(false));
     let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -196,6 +255,11 @@ pub fn start(
     // in order, and workers share no lock.
     let mut txs = Vec::new();
     let mut handles = Vec::new();
+    let caps = Caps {
+        flows: CAPS.flows.div_ceil(workers),
+        bytes: CAPS.bytes / workers,
+        idle: CAPS.idle,
+    };
     for i in 0..workers {
         let (tx, rx) = sync_channel::<Job>(queue_max.div_ceil(workers));
         txs.push(tx);
@@ -203,7 +267,7 @@ pub fn start(
         handles.push(
             std::thread::Builder::new()
                 .name(format!("ips-worker-{i}"))
-                .spawn(move || worker(&sensor, rx, &bytes))
+                .spawn(move || worker(&sensor, rx, &bytes, caps))
                 .expect("spawn worker"),
         );
     }
@@ -214,10 +278,16 @@ pub fn start(
         .spawn(move || {
             let m = &sensor.stats;
             let mut next_stats = Instant::now();
+            let mut handshakes = Handshakes::default();
             while !s.load(Ordering::Relaxed) {
                 if Instant::now() >= next_stats {
                     next_stats = Instant::now() + Duration::from_secs(1);
                     note_kernel(&mut cap, m);
+                    if !origin.refresh() {
+                        sensor.unsure.store(true, Ordering::Relaxed);
+                        handshakes = Handshakes::default();
+                        sensor.logger.info(NO_PROOF);
+                    }
                 }
                 let frame = match cap.next_packet() {
                     Ok(p) => p,
@@ -244,6 +314,15 @@ pub fn start(
                         continue;
                     }
                 };
+                let ts = frame.header.ts;
+                let at = Duration::from_secs(ts.tv_sec as u64)
+                    + Duration::from_micros(ts.tv_usec as u64);
+                let ours = p.tcp.is_some_and(|t| t.syn_ack) && origin.wrote(&p, at);
+                let opening = handshakes.note(&p, ours);
+                if p.payload.is_empty() && opening.is_none() {
+                    m.skip(Skip::Empty);
+                    continue;
+                }
                 let n = p.payload.len();
                 if q.load(Ordering::Relaxed) + n > QUEUE_BYTES {
                     add(&m.queue_dropped);
@@ -255,6 +334,8 @@ pub fn start(
                     src_port: p.src_port,
                     dst_port: p.dst_port,
                     blockable: p.blockable,
+                    tcp: p.tcp,
+                    opening,
                     payload: p.payload.into(),
                 };
                 q.fetch_add(n, Ordering::Relaxed);
@@ -289,25 +370,55 @@ fn note_kernel(cap: &mut pcap::Capture<pcap::Active>, m: &Stats) {
     }
 }
 
+/// How often connections are checked for silence.
+const EXPIRE_EVERY: Duration = Duration::from_secs(1);
+
 /// A panic costs the packet that caused it, not the worker: an attacker who
 /// finds one must not be able to switch the sensor off with it.
-fn worker(sensor: &Sensor, rx: Receiver<Job>, bytes: &AtomicUsize) {
-    let mut sc = Scratch::default();
-    for job in rx {
+fn worker(sensor: &Sensor, rx: Receiver<Job>, bytes: &AtomicUsize, caps: Caps) {
+    let mut insp = Inspector::new(&sensor.matcher, caps);
+    let mut next_expire = Instant::now() + EXPIRE_EVERY;
+    let mut stopping = false;
+    while !stopping {
+        let wait = next_expire.saturating_duration_since(Instant::now());
+        let job = if wait.is_zero() {
+            next_expire = Instant::now() + EXPIRE_EVERY;
+            None
+        } else {
+            match rx.recv_timeout(wait) {
+                Ok(job) => Some(job),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    stopping = true;
+                    None
+                }
+            }
+        };
         #[cfg(feature = "fault")]
-        if job.payload.starts_with(b"KILL-WORKER") {
+        if (job.as_ref()).is_some_and(|j| j.payload.starts_with(b"KILL-WORKER")) {
             return;
         }
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            #[cfg(feature = "fault")]
-            fault(sensor, &job.payload);
-            sensor.inspect(&job.packet(), &mut sc);
+        let r = catch_unwind(AssertUnwindSafe(|| match &job {
+            Some(job) => {
+                #[cfg(feature = "fault")]
+                fault(sensor, &job.payload);
+                sensor.inspect(&job.packet(), job.opening, &mut insp);
+            }
+            // At the end nothing more is coming on any connection.
+            None if stopping => sensor.expire(&mut insp, Instant::now() + caps.idle),
+            None => sensor.expire(&mut insp, Instant::now()),
         }));
-        bytes.fetch_sub(job.payload.len(), Ordering::Relaxed);
-        sensor.stats.queued.fetch_sub(1, Ordering::Relaxed);
+        if let Some(job) = &job {
+            bytes.fetch_sub(job.payload.len(), Ordering::Relaxed);
+            sensor.stats.queued.fetch_sub(1, Ordering::Relaxed);
+        }
         if r.is_err() {
-            sc = Scratch::default();
-            add(&sensor.stats.panics);
+            // Whatever state it left behind is not to be trusted.
+            insp = Inspector::new(&sensor.matcher, caps);
+            add(&sensor.stats.flow_resets);
+            if job.is_some() {
+                add(&sensor.stats.panics);
+            }
         }
     }
 }
@@ -327,6 +438,7 @@ fn fault(sensor: &Sensor, payload: &[u8]) {
             response_time: 0.0,
             dst: "192.0.2.1".into(),
             src_port: 1,
+            proven: false,
             asked: std::time::Instant::now(),
         });
     }

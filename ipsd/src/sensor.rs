@@ -1,4 +1,4 @@
-//! One inspected packet, start to finish: match, ALERT line, allowlist,
+//! One inspected packet, start to finish: match (`inspect`), ALERT line, allowlist,
 //! block decision, SIEM message. A port of `sniffer._process_packet`, with
 //! the same rules:
 //!
@@ -8,23 +8,25 @@
 //!   counted;
 //! * repeats of one ALERT are folded into one line a minute (`alertgate`);
 //!   the threshold and the SIEM socket still get every hit;
-//! * a block needs block mode, a proven source (TCP ACK without SYN), at
+//! * a block needs block mode, TCP with ACK and without SYN, at
 //!   least one rule whose action is block, and the threshold -- in that
-//!   order, so alert-only rules and unproven sources never advance it.
+//!   order, so alert-only rules and other packets never advance it.
 
-use crate::alertgate::AlertGate;
+use crate::alertgate::{AlertGate, Trust};
 use crate::blocker::{Blocker, Request};
 use crate::config::Config;
 use crate::decide::{decide, Decision};
 use crate::events::{alert_line, repeat_line, siem_message};
+use crate::flows::Opening;
+use crate::inspect::{Finding, Inspector};
 use crate::logger::{timestamp, Logger};
-use crate::matcher::{Matcher, Scratch};
+use crate::matcher::Matcher;
 use crate::packet::{Extracted, Packet};
 use crate::rules::Rule;
 use crate::siem::Siem;
 use crate::stats::{add, Stats};
 use crate::threshold::{ThresholdTracker, MAX_TRACKED};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -45,6 +47,10 @@ pub struct Sensor {
     pub logger: Arc<Logger>,
     pub gate: Mutex<AlertGate>,
     pub stats: Stats,
+    /// What is captured from.
+    pub interface: String,
+    /// Once others could send through the interface, no proof counts again.
+    pub unsure: AtomicBool,
 }
 
 impl Sensor {
@@ -69,44 +75,80 @@ impl Sensor {
             logger,
             gate: Mutex::new(AlertGate::new(Instant::now())),
             stats: Stats::default(),
+            interface: "lo".into(),
+            unsure: AtomicBool::new(false),
         })
     }
 
-    /// The hot path: None, with nothing allocated, when no rule matches.
-    pub fn inspect(&self, p: &Packet<'_>, sc: &mut Scratch) -> Option<Outcome> {
+    /// The hot path. A bare ACK is only shown to the connection table.
+    pub fn inspect(&self, p: &Packet<'_>, opening: Option<Opening>, insp: &mut Inspector) {
         let start = Instant::now();
-        self.matcher.scan(p.payload, p.dst_port, sc);
+        let f = insp.packet(&self.matcher, p, opening, start, &self.stats);
         let took = start.elapsed();
+        if !f.hits.is_empty() {
+            self.respond(&f.item_of(p), &f, took.as_secs_f64());
+        }
+        self.respond_finished(insp);
+        // Last, so a packet whose response panics is a panic and nothing else.
+        if p.payload.is_empty() {
+            return add(&self.stats.empty);
+        }
         self.stats
             .detect_ns
             .fetch_add(took.as_nanos() as u64, Relaxed);
-        let outcome = (!sc.found.is_empty()).then(|| {
-            let hits: Vec<usize> = sc.found.iter().map(|&(_, _, i)| i).collect();
-            self.respond(&Extracted::from(*p), &hits, took.as_secs_f64())
-        });
-        // Last, so a packet whose response panics is a panic and nothing else.
         add(&self.stats.inspected);
-        outcome
+    }
+
+    /// About once a second: connections that have gone quiet.
+    pub fn expire(&self, insp: &mut Inspector, now: Instant) {
+        while insp.expire(now, &self.stats) {
+            self.respond_finished(insp);
+        }
+    }
+
+    /// Asked again for each block: a connection may have been proven just
+    /// before the interface got guests.
+    fn link_is_sure(&self) -> bool {
+        let on = &self.interface;
+        if on != "lo" && !crate::origin::only_we_send(on) {
+            self.unsure.store(true, Relaxed);
+        }
+        !self.unsure.load(Relaxed)
+    }
+
+    fn respond_finished(&self, insp: &mut Inspector) {
+        for (key, f) in insp.finished(&self.matcher) {
+            self.respond(&f.item(&key), &f, 0.0);
+        }
     }
 
     #[cfg(test)]
     fn process(&self, item: &Extracted) -> Outcome {
-        let mut sc = Scratch::default();
+        let mut sc = crate::matcher::Scratch::default();
         self.matcher
             .scan(item.payload.as_bytes(), item.dst_port, &mut sc);
         let hits: Vec<usize> = sc.found.iter().map(|&(_, _, i)| i).collect();
-        self.respond(item, &hits, 0.0)
+        let f = Finding {
+            hits,
+            ..Default::default()
+        };
+        self.respond(item, &f, 0.0)
     }
 
     /// A match, once found: ALERT line, allowlist, block decision, SIEM.
-    fn respond(&self, item: &Extracted, hits: &[usize], seconds: f64) -> Outcome {
+    fn respond(&self, item: &Extracted, f: &Finding, seconds: f64) -> Outcome {
+        let hits = &f.hits[..];
         let matched: Vec<&Rule> = hits.iter().map(|&i| &self.matcher.rules()[i]).collect();
         let rules: Vec<String> = matched.iter().map(|r| r.name.clone()).collect();
         let write = self.gate.lock().unwrap_or_else(|e| e.into_inner()).check(
             &item.src_ip,
             item.dst_port,
             hits,
-            item.blockable,
+            match (item.blockable, f.proven) {
+                (true, true) => Trust::Handshake,
+                (true, false) => Trust::Ack,
+                (false, _) => Trust::None,
+            },
             Instant::now(),
         );
         if write {
@@ -140,6 +182,7 @@ impl Sensor {
                 response_time: seconds,
                 dst: item.dst_ip.clone(),
                 src_port: item.src_port,
+                proven: f.proven && !b.core.is_blocked(&item.src_ip) && self.link_is_sure(),
                 asked: Instant::now(),
             });
         }

@@ -137,8 +137,8 @@ def test_replay_and_score_end_to_end(tmp_path):
     assert not any(m.startswith("sqli ") for m in result["missed"])
     assert result["variants"]["plain"]["flagged"] == 1          # the attack, not the benign
     # KNOWN GAP, asserted so it cannot change unnoticed: a keyword split
-    # across two TCP segments is not seen, because matching is per packet.
-    # Plan Phase 11 (stream reassembly) is expected to flip this assertion.
+    # across two TCP segments is not seen, because this sensor matches per
+    # packet. `ipsd` follows connections and finds it (test_rust_parity.py).
     assert result["variants"]["split-segments"]["flagged"] == 0
 
 

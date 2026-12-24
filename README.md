@@ -158,7 +158,8 @@ baseline is re-measured, so every detection change is reported against the
 previous numbers. [`docs/EVAL_BASELINE.md`](docs/EVAL_BASELINE.md) holds the
 current ones.
 
-`ips-eval run --pcap FILE` writes one JSON event per inspected packet and
+`ips-eval run --pcap FILE` writes one JSON event per inspected packet (with
+`--follow`, also one for a connection that ends with a finding) and
 `ips-eval score` scores them; any sensor that writes that format can be
 measured the same way.
 
@@ -167,9 +168,10 @@ measured the same way.
 
 `ipsd/` is a Rust rewrite of the sensor, built beside the Python one and
 held to it by tests. It reads the same `IPS_*` variables, writes the same
-ALERT and BLOCK lines and SIEM messages, and makes the same block decisions
-(proven source, block-action rule, threshold, allowlist). How it blocks is
-its own; see "How ipsd blocks" below.
+ALERT and BLOCK lines and SIEM messages, and for whole packets makes the same
+block decisions (block-action rule, threshold, allowlist). How it follows
+connections, proves a source and blocks is its own; see "Following
+connections" and "How ipsd blocks" below.
 It has not yet run on the VPS; until it has (plan Run 3), the Python sensor
 is the reference.
 
@@ -199,7 +201,61 @@ where); `ipsd/Dockerfile` runs it as its own user in a container (`docker build 
 directory; the run command is at the top of the file). Both start in alert
 mode and use the nftables backend.
 
-What it reports, in `ips_events.log`:
+### Following connections
+
+The Python sensor looks at one packet at a time, and so misses a keyword that
+is cut in two. `ipsd run` searches every packet the same way, and then what
+the connection adds:
+
+- **Bytes on both sides of a cut are searched together**, in the order of the
+  stream, whatever order they arrive in. Nothing is joined across missing
+  bytes.
+- **A chunked HTTP body is searched without the chunk sizes** in it.
+- **One packet is one event at most.** A keyword cut in two is one event. A
+  request with two keywords in different packets gives one for each, and both
+  count towards the threshold.
+- **It adds to the search of single packets and never skips it.** Whatever a
+  sender does to the connection, an attack that is whole in one packet is
+  found as before. One exception: data inside a SYN-ACK that arrives, which
+  a server ignores, is no longer captured on Ethernet.
+- **It is bounded**: 20,000 connections and 32 MB over all workers, 30 seconds
+  of silence. Over a limit the connection used longest ago goes, first those
+  without a handshake. That can cost a split attack at that very moment, and
+  a block then needs conntrack's word again.
+
+What it does not find is a *split* keyword (one that is whole in one packet
+always is) when:
+
+- the sender pauses for more than 30 seconds between the two parts;
+- more than 32 pieces or 16 KB wait behind a missing one. A sender can bring
+  this about with small pieces far ahead, which a server ignores, and nothing
+  more is joined on that connection until it falls silent;
+- more than 1 MiB of a connection was lost, until it falls silent or a new
+  one starts on its ports;
+- a decoy that the server throws away, such as a segment with a bad checksum,
+  takes the place of the real bytes. Overlapping pieces are read as Linux
+  reads them, except where Linux had already merged some that wait;
+- the cut is made by IP fragments: only the first is searched, later ones are
+  counted (`fragments`);
+- one part is in the SYN itself (TCP Fast Open), or a byte between the parts
+  is sent as TCP urgent data, which most servers leave out; or
+- an HTTP `Content-Length` that is not true hides where a chunked body starts.
+
+A split attack that is sent again with other cuts can count twice.
+A FIN does not end a connection here, only silence or a new handshake does.
+HTTP fields have no names yet, because no rule can ask for one.
+
+The health line says how many connections were followed and evicted, how many
+began as TLS or SSH (`encrypted`: only what is readable can be searched), and
+at how many places bytes were missing (`gaps`). `tables lost` counts how often
+a worker forgot its connections because of a crash.
+
+`ipsd replay` works like `ipsd run`; with `--no-reassembly` it works like the
+Python sensor, which is how the two are compared.
+
+### What it reports
+
+In `ips_events.log`:
 
 - **Every packet has one counter**: inspected, empty, other protocol,
   fragment, unparsed, dropped at the queue, or lost to a panic. Packets the
@@ -208,13 +264,16 @@ What it reports, in `ips_events.log`:
 - **`Health: ...` once a minute**, at the start and at the end: mode,
   interface, rules and their hash, all the counters. The same facts go to
   `<log file>.health`, which `ipsd status` reads.
-- **At most 200 ALERT lines a second.** For one source, port and set of rules
+- **At most 300 ALERT lines a second.** For one source, port and set of rules
   the first 10 are written, then one line a minute says how many more there
-  were. UDP and TCP without ACK have their own half of that, so a flood of
-  forged UDP does not push out attacks over TCP. A flood of forged TCP ACK
-  packets still can. What no line mentions is counted as `untold`, and the
-  health line turns into a WARNING. The block threshold
-  and the SIEM socket still get every hit.
+  were. Connections with a handshake that ipsd saw, other TCP with ACK, and
+  everything else each have a third of that, so a flood of forged packets
+  does not push out an attack over a connection of the first kind. Where ipsd
+  cannot see handshakes (see "How ipsd blocks") all real connections are of
+  the second kind, and forged ACK packets can push out their lines, and the
+  connections themselves from the table. What no line mentions is counted as
+  `untold`, and the health line turns into a WARNING. The block threshold and
+  the SIEM socket still get every hit.
 - **At 512 MB the file takes no more alerts** until something rotates it;
   health lines still fit. `deploy/honeypot-vps.sh` sets that up on the VPS.
   Anywhere else, give logrotate the file (`daily`, `maxsize 200M`, `create`),
@@ -247,23 +306,43 @@ in the firewall:
   whatever you change or add in it is undone the same way, except bans. A ban
   you remove (`ipsd unblock x`) stays removed once ipsd has noticed, which
   takes up to 10 seconds; flush the firewall before that and it comes back.
+  Until then ipsd does not ban that address again either.
   A ban you add with `nft` yourself is lost at the next repair.
 - **Bans survive a restart of ipsd, not a reboot.** They also stay when you
   go back to alert mode or remove the container: run `ipsd unblock --all`
   first, or `nft delete table inet ipsd` afterwards.
 - **An address you allowlist is let out at the next start** in block mode, of
   bans made with the older backends too.
-- **The source must have a real connection.** ipsd asks conntrack about the
-  exact connection that matched. No answer means no block, and block mode
-  does not start if conntrack does not work, so `IPS_CONNTRACK_CHECK=auto`
-  means `on` here, with every Linux backend. The kernel must be tracking
-  connections: this backend makes it, with the others some rule of yours has
-  to (ufw's do).
-- **An attacker who resets the connection right behind the attack is not
-  blocked**, only logged (`Not blocking x`). A connection that was reset
-  proves nothing, because a forger can bring conntrack's entry that far
-  without ever hearing from this host. A client that reads the answer first
-  is slower than ipsd's check.
+- **The source must have a real connection.** ipsd sees the SYN-ACK that this
+  host sends, and only a client that received it can send its number back.
+  A connection that did so is proven while ipsd follows it, also when the
+  client resets it right behind the attack. After 30 seconds of silence, when
+  the table was full, or for a connection older than ipsd, it asks conntrack
+  about that exact connection instead. So a client that waits that long and
+  then attacks and resets is only logged. No answer means no block, and block mode does not start if conntrack does not work, so
+  `IPS_CONNTRACK_CHECK=auto` means `on` here, with every Linux backend. The
+  kernel must be tracking connections: this backend makes it, with the others
+  some rule of yours has to (ufw's do).
+- **It always asks conntrack where others could send through this host**: on
+  `any`, on a port of a bridge or bond, on an interface with VLANs or macvlan
+  guests on it, for IPv6 on a host that forwards it, for an address that no
+  interface has (a local route, or a guest that is routed to), on a link that
+  is neither Ethernet nor loopback, and when there are so many ports that the
+  kernel refuses the longer filter. Except for IPv6 and single addresses, the
+  log says so. A
+  guest whose macvlan was moved to its own network namespace, as Docker's
+  macvlan networks do, cannot be noticed: do not use block mode beside one
+  that you do not trust.
+- **On Windows there is no conntrack.** A block there rests on the ACK flag
+  alone, which anyone can forge.
+- **A connection that was reset right behind the attack is only logged**
+  (`Not blocking x`) when conntrack has to be asked. Its entry proves nothing
+  then, because a forger can bring it that far without ever hearing from this
+  host.
+- **conntrack can be fooled from the same wire.** Someone on this host's own
+  network segment, or whose traffic it forwards, can forge both sides of a
+  connection and so get an address blocked. A sender elsewhere cannot. Put
+  the addresses that must never be blocked in `IPS_ALLOWED_IPS`.
 - **The SIEM socket carries the decision.** `blocked` in a pushed message is
   sent before the firewall has answered. The log has the result.
 
@@ -276,13 +355,16 @@ restart, and run `nft delete table inet ipsd`.
 What is tested, and how:
 
 - `tests/test_rust_parity.py`: identical events to the Python sensor on
-  every rule and a set of edge packets, and identical configuration and
-  refusals for a table of environments. Skips when `ipsd` is not built.
+  every rule and a set of edge packets; following connections adds nothing to
+  whole requests and finds every rule cut at every place in its keyword; and
+  identical configuration and refusals for a table of environments. Skips
+  when `ipsd` is not built.
 - `tests/test_ipsd_live.py`: against a real kernel, in throwaway network
   namespaces -- capture, block (nftables, ipset and iptables), the next connection
   dropped, `list`, `unblock`; alert mode installs nothing; block mode
   does not start without its tools; a flushed firewall, a tool that fails or
-  hangs, a restart and forged packets; floods, VLAN tags, IPv6 extension headers and
+  hangs, a restart and forged packets; attackers who reset, and attacks cut in
+  two; floods, VLAN tags, IPv6 extension headers and
   fragments, with counters that add up; and blocking as an unprivileged user
   with the two capabilities. With `IPSD_FAULT_BIN` set to a build with
   `--features live,fault` it also kills each kind of thread in turn. Needs Linux and root;
@@ -306,8 +388,9 @@ KNOWN DIFFERENCE: the Python sensor inspects a payload only when scapy
 leaves it undissected (`Raw`). On a port where scapy has a dissector (DNS,
 SMB, NTP, ...) and the bytes parse as that protocol, Python skips it and
 `ipsd` inspects it. No port in `rules.json` is affected today.
-Counting, alert folding, health lines and the receive-only socket are in
-`ipsd` alone; none of them changes what is detected.
+Following connections is in `ipsd` alone: it finds split attacks that Python
+misses. So are counting, alert folding, health lines and the receive-only
+socket, which change nothing about detection.
 
 Only `ipsd` captures VLAN-tagged frames, IPv6 packets with extension headers
 and later fragments; the Python sensor's filter leaves them out.
@@ -386,13 +469,13 @@ Watch what it *would* have blocked for a while. Only then switch
 | --- | --- | --- |
 | `IPS_ALLOWED_IPS` | loopback | Addresses or CIDR networks never blocked (`203.0.113.7,198.51.100.0/24`). A malformed entry refuses to start. |
 | `IPS_FIREWALL` | `ipset` | `iptables`: one DROP rule per address (`ip6tables` for IPv6), permanent until `tools/unblock.py`. `ipset`: addresses go into the `ips-block` / `ips-block6` sets behind one DROP rule each, expire after `IPS_BLOCK_TIMEOUT` seconds (86400) and are capped at `IPS_BLOCK_MAX` (65536). Needs the `ipset` package. `nftables`: ipsd only, see "How ipsd blocks"; the Python sensor refuses to block with it. |
-| `IPS_CONNTRACK_CHECK` | `auto` | Before blocking, ask conntrack whether the source completed a TCP handshake with this host. `auto` checks when `conntrack` is installed, `on` refuses to block without it, `off` skips it. ipsd treats `auto` as `on`. |
+| `IPS_CONNTRACK_CHECK` | `auto` | Before blocking, ask conntrack whether the source completed a TCP handshake with this host. `auto` checks when `conntrack` is installed, `on` refuses to block without it, `off` skips it. ipsd treats `auto` as `on`, and does not need to ask about a handshake it saw itself. |
 | `IPS_DECODE_PAYLOADS` | `1` | Also match the payload percent-decoded once, as the SIEM does. `0` matches raw bytes only. |
 
-Only a TCP segment from a completed handshake (ACK set, SYN clear) can lead
-to a block; a match on a bare SYN or on UDP is logged and sent to the SIEM
-but never blocked, because its source address proves nothing. With the
-conntrack check on top, a spoofed source cannot get an address blocked.
+Only TCP with ACK set and SYN clear can lead to a block; a match on a bare
+SYN or on UDP is logged and sent to the SIEM but never blocked, because its
+source address proves nothing. Anyone can set those flags too: it is the
+handshake check on top that proves the source, and with `off` there is none.
 
 On the VPS put your admin IP in `IPS_ALLOWED_IPS`. With ipsd: `apt install
 conntrack nftables` and `IPS_FIREWALL=nftables`. With the Python sensor: `apt

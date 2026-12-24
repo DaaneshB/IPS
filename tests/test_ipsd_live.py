@@ -63,6 +63,9 @@ pytestmark = pytest.mark.skipif(
     reason="needs Linux root with unshare/iptables/ipset/nft/conntrack and ipsd built --features live",
 )
 
+# /sys shows the network namespace it was mounted in, and ipsd asks it.
+SYSFS = "mount -t sysfs sysfs /sys\n"
+
 CLIENT = textwrap.dedent('''
     import os, socket, sys
     query = b"" if os.environ.get("CLEAN") else b"?q=1 union select 1"
@@ -145,7 +148,7 @@ def _run(tmp_path: Path, family: str, firewall: str, extra_env: dict | None = No
         "IPS_FIREWALL": firewall, "IPS_LOG_FILE": str(tmp_path / "ips.log"),
         **(extra_env or {}),
     }
-    proc = subprocess.run(["unshare", "-n", "bash", "-c", SCRIPT], env=env, capture_output=True,
+    proc = subprocess.run(["unshare", "-nm", "bash", "-c", SYSFS + SCRIPT], env=env, capture_output=True,
                           text=True, timeout=60)
     lines = dict(line.split(": ", 1) for line in proc.stdout.splitlines() if ": " in line)
     lines["log"] = (tmp_path / "ips.log").read_text() if (tmp_path / "ips.log").exists() else ""
@@ -311,16 +314,46 @@ def test_a_block_the_firewall_refused_is_reported_and_tried_again(tmp_path):
 
 
 def test_a_tool_that_hangs_costs_two_seconds_not_the_sensor(tmp_path):
+    """Forged packets, because conntrack is only asked about connections that
+    ipsd did not see open."""
+    (tmp_path / "forged.py").write_text(FORGED)
     said, run, log = _drill(tmp_path, """
         tool conntrack "sleep 30"
         start 60
-        touch "$OUT/break"; attack 9 6 >/dev/null; attack 8 6 >/dev/null; attack 7 6 >/dev/null
+        touch "$OUT/break"
+        for i in 9 8 7; do "$PY" "$OUT/forged.py" 192.0.2.$i 6; done
         t=$(date +%s%N); finish; echo "ms: $(( ($(date +%s%N) - t) / 1000000 ))"
-    """)
+    """, PY=sys.executable)
     assert said["exit"] == "0", run
     assert int(said["ms"]) < 6000, said
     assert "conntrack timed out" in log and "[BLOCK]" not in log
     assert re.search(r"blocked 0, refused 0, failed [1-9]", log), log
+
+
+OLDER = textwrap.dedent("""
+    import socket, sys, time
+    s = socket.create_connection(("192.0.2.1", 8080), source_address=("192.0.2.9", 0))
+    open(sys.argv[1], "w").close()
+    time.sleep(3)
+    s.sendall(b"GET / HTTP/1.1\\r\\n")
+    for n in range(6):
+        s.sendall(b"X: 1 union select 1\\r\\n")
+        time.sleep(0.05)
+""")
+
+
+def test_a_connection_older_than_ipsd_is_checked_with_conntrack(tmp_path):
+    (tmp_path / "older.py").write_text(OLDER)
+    said, run, log = _drill(tmp_path, """
+        nft add table inet t; nft add chain inet t c "{ type filter hook input priority 0; }"
+        nft add rule inet t c ct state established accept
+        python3 "$OUT/older.py" "$OUT/open" & old=$!
+        while [ ! -e "$OUT/open" ]; do sleep 0.02; done
+        start 60; wait $old; sleep 0.5
+        echo "attacker: $(banned 192.0.2.9)"
+        finish
+    """)
+    assert said["attacker"] == "1", run + log
 
 
 def test_a_restart_keeps_the_bans(tmp_path):
@@ -489,6 +522,319 @@ def test_a_guessed_handshake_blocks_nobody(tmp_path):
     assert "Not blocking 192.0.2.7" in log
 
 
+# As CLIENT, but the connection is gone right behind the request.
+RESET = textwrap.dedent("""
+    import socket, struct, sys
+    for _ in range(int(sys.argv[2])):
+        s = socket.socket(); s.settimeout(1.5); s.bind((sys.argv[1], 0))
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        try:
+            s.connect(("192.0.2.1", 8080))
+            s.sendall(b"GET /?q=1 union select 1 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+        except OSError:
+            pass
+        s.close()
+""")
+
+
+@pytest.mark.parametrize("firewall", ["nftables", "ipset"])
+def test_a_client_that_resets_every_connection_is_blocked(tmp_path, firewall):
+    """conntrack forgets that such a connection was real; ipsd saw it open."""
+    (tmp_path / "reset.py").write_text(RESET)
+    said, run, log = _drill(tmp_path, """
+        start 60
+        python3 "$OUT/reset.py" 192.0.2.9 6; sleep 0.5
+        echo "attacker: $(banned 192.0.2.9) $(clean 9)"
+        finish
+    """, IPS_FIREWALL=firewall)
+    assert said["attacker"] == "1 TimeoutError", run + log
+    assert log.count("[BLOCK]") == 1 and "Not blocking" not in log, log
+
+
+# A second machine: `there` runs a program on it.
+WIRE = """
+        ip addr del 192.0.2.9/32 dev lo; ip addr del 192.0.2.7/32 dev lo
+        unshare -n sleep 60 & peer=$!; sleep 0.3
+        ip link add wire type veth peer name far netns $peer
+        ip addr add 192.0.2.1/24 dev wire; ip link set wire up
+        there() { nsenter -t $peer -n "$@"; }
+        there ip addr add 192.0.2.9/24 dev far; there ip link set far up
+"""
+REAL = {"IPS_CONFIRM_BLOCK": "1", "IPS_ALLOWED_IPS": "192.0.2.77"}
+
+
+def test_the_same_over_a_wire(tmp_path):
+    """On loopback every packet is this host's own. Here ipsd must tell its
+    SYN-ACKs from a neighbour's."""
+    (tmp_path / "reset.py").write_text(RESET)
+    said, run, log = _drill(tmp_path, WIRE + """
+        IPS_INTERFACE=wire start 60
+        there python3 "$OUT/reset.py" 192.0.2.9 6; sleep 0.5
+        echo "attacker: $(banned 192.0.2.9) $(there python3 "$OUT/client.py" 4 192.0.2.9 192.0.2.1 1)"
+        finish; kill $peer
+    """, **REAL)
+    assert said["attacker"] == "1 TimeoutError", run + log
+    assert "Not blocking" not in log, log
+
+
+# "SYN-ACKs" in this host's name to an address that never called, plain, with
+# VLAN tags and with an extra header, and the "answer" that one would give.
+FORGED_ANSWER = textwrap.dedent("""
+    from scapy.all import AH, Dot1Q, Ether, IP, TCP, Raw, sendp
+    import sys
+    host, other, dst = sys.argv[1:4]
+    victim, frames = "203.0.113.50", []
+    for n in range(24):
+        mac = (host, other)[n % 2]
+        tag = [None, Dot1Q(vlan=7), Dot1Q(vlan=7) / Dot1Q(vlan=8), None][n // 2 % 4]
+        ip = IP(src="192.0.2.1", dst=victim)
+        if n // 2 % 4 == 3:
+            ip = ip / AH(nh=6, payloadlen=1, icv=b"")
+        eth = Ether(src=mac, dst=dst)
+        frames.append((eth / tag if tag else eth) / ip
+                      / TCP(sport=8080, dport=(80, 5000)[n // 8 % 2] + n, flags="SA", seq=1000, ack=1))
+        if n % 5 == 4:  # an IPv4 packet that is announced as IPv6
+            frames[-1].type = 0x86DD
+        frames.append(Ether(src=other, dst="ff:ff:ff:ff:ff:ff") / IP(src=victim, dst="192.0.2.1")
+                      / TCP(sport=(80, 5000)[n // 8 % 2] + n, dport=8080, flags="PA", seq=1, ack=1001)
+                      / Raw(b"GET /?q=1 union select 1 HTTP/1.1"))
+    sendp(frames, iface="far", verbose=False, inter=0.01)
+""")
+
+
+def test_a_neighbour_cannot_answer_for_this_host(tmp_path):
+    pytest.importorskip("scapy.all")
+    (tmp_path / "answer.py").write_text(FORGED_ANSWER)
+    said, run, log = _drill(tmp_path, WIRE + """
+        IPS_INTERFACE=wire start 60
+        there "$PY" "$OUT/answer.py" $(cat /sys/class/net/wire/address) 02:00:00:00:00:98 \
+            ff:ff:ff:ff:ff:ff; sleep 0.7
+        echo "victim: $(banned 203.0.113.50)"
+        finish; kill $peer
+    """, PY=sys.executable, **REAL)
+    assert said["victim"] == "0", log
+    assert "Not blocking 203.0.113.50" in log, "the test did not reach the threshold"
+
+
+@pytest.mark.parametrize("interface", ["any", "v2"])
+def test_a_guest_on_a_bridge_cannot_either(tmp_path, interface):
+    """The host sends its frame on, so by direction alone it looks like ours."""
+    pytest.importorskip("scapy.all")
+    (tmp_path / "answer.py").write_text(FORGED_ANSWER)
+    said, run, log = _drill(tmp_path, f"""
+        unshare -n sleep 60 & peer=$!; unshare -n sleep 60 & p2=$!; sleep 0.3
+        ip link add br0 type bridge && echo "bridge: ok" || {{ kill $peer $p2; exit; }}
+        ip link add v1 type veth peer name far netns $peer; ip link add v2 type veth peer name far netns $p2
+        for v in v1 v2; do ip link set $v master br0; ip link set $v up; done
+        ip link set br0 up; ip addr add 192.0.2.1/24 dev br0
+        nsenter -t $peer -n ip link set far up; nsenter -t $p2 -n ip link set far up
+        bridge fdb add 02:00:00:00:00:22 dev v2 master static; sleep 0.5
+        IPS_INTERFACE={interface} start 60
+        nsenter -t $peer -n "$PY" "$OUT/answer.py" 02:00:00:00:00:97 02:00:00:00:00:98 \\
+            02:00:00:00:00:22; sleep 0.7
+        echo "victim: $(banned 203.0.113.50)"
+        finish; kill $peer $p2
+    """, PY=sys.executable, **REAL)
+    if "bridge" not in said:
+        assert not os.environ.get("CI"), "no bridges here"
+        pytest.skip("this kernel has no bridges")
+    assert said["victim"] == "0", log
+    assert "Not blocking 203.0.113.50" in log, "the test did not reach the threshold"
+
+
+# The same from a host that sends its frames through this one.
+PASSED_ON = textwrap.dedent("""
+    from scapy.all import Ether, IP, TCP, Raw, sendp
+    import sys
+    frames = []
+    for n in range(6):
+        for src, dst, sport, dport, flags, seq, ack, data in (
+                ("192.0.2.50", "203.0.113.50", 8080, 4000 + n, "SA", 1000, 1, b""),
+                ("203.0.113.50", "192.0.2.50", 4000 + n, 8080, "PA", 1, 1001,
+                 b"GET /?q=1 union select 1 HTTP/1.1")):
+            frames.append(Ether(src="02:00:00:00:00:98", dst=sys.argv[1]) / IP(src=src, dst=dst)
+                          / TCP(sport=sport, dport=dport, flags=flags, seq=seq, ack=ack) / Raw(data))
+    sendp(frames, iface="far", verbose=False, inter=0.03)
+""")
+
+
+def test_a_host_that_forwards_proves_nothing_with_what_it_passes_on(tmp_path):
+    pytest.importorskip("scapy.all")
+    (tmp_path / "pass.py").write_text(PASSED_ON)
+    said, run, log = _drill(tmp_path, WIRE + """
+        ip route add 203.0.113.0/24 dev wire
+        ip neigh add 203.0.113.50 lladdr 02:00:00:00:00:55 dev wire
+        echo 1 > /proc/sys/net/ipv4/ip_forward
+        IPS_INTERFACE=wire start 60
+        there "$PY" "$OUT/pass.py" $(cat /sys/class/net/wire/address); sleep 0.7
+        echo "victim: $(banned 203.0.113.50)"
+        finish; kill $peer
+    """, PY=sys.executable, **REAL)
+    assert said["victim"] == "0", log
+    assert "Not blocking 203.0.113.50" in log, "the test did not reach the threshold"
+
+
+@pytest.mark.parametrize("change", [
+    "ip link set wire master br0",
+    "ip link add link wire name guest type macvlan mode bridge",
+])
+def test_an_interface_that_gets_guests_proves_nothing_any_more(tmp_path, change):
+    """And a client that resets, which only a proof can get blocked, shows it."""
+    (tmp_path / "reset.py").write_text(RESET)
+    said, run, log = _drill(tmp_path, WIRE + f"""
+        ip link add br0 type bridge
+        IPS_INTERFACE=wire start 60
+        {change} && echo "changed: yes"; sleep 1.5
+        ip link set wire nomaster; there python3 "$OUT/reset.py" 192.0.2.9 6; sleep 0.5
+        echo "resets: $(banned 192.0.2.9)"
+        finish; kill $peer
+    """, **REAL)
+    if "changed" not in said:
+        assert "macvlan" in change or not os.environ.get("CI"), "no bridges here"
+        pytest.skip("this kernel cannot do that")
+    assert log.count("Handshakes cannot be seen for certain") == 1, log
+    assert said["resets"] == "0" and "Not blocking 192.0.2.9" in log, log
+
+
+# Proven while the check of the interface was up to a second old, and kept.
+KEPT = textwrap.dedent("""
+    import socket, sys, time
+    from scapy.all import Ether, IP, TCP, Raw, raw
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); s.bind(("far", 0))
+    host, victim, pairs, attacks = "192.0.2.1", "203.0.113.50", [], []
+    def frame(src, dst, sport, dport, flags, seq, ack, data=b""):
+        return raw(Ether(src="02:00:00:00:00:98", dst="02:00:00:00:00:55") / IP(src=src, dst=dst)
+                   / TCP(sport=sport, dport=dport, flags=flags, seq=seq, ack=ack) / Raw(data))
+    for n in range(6):
+        pairs += [frame(host, victim, 8080, 4000 + n, "SA", 1000, 1),
+                  frame(victim, host, 4000 + n, 8080, "A", 1, 1001)]
+        attacks.append(frame(victim, host, 4000 + n, 8080, "PA", 1, 1001,
+                             b"GET /?q=1 union select 1 HTTP/1.1"))
+    open(sys.argv[1], "w").close()
+    end = time.time() + 3
+    while time.time() < end:
+        for f in pairs:
+            s.send(f)
+        time.sleep(0.003)
+    time.sleep(1)
+    for f in attacks:
+        s.send(f); time.sleep(0.03)
+""")
+
+
+def test_a_proof_from_just_before_the_guests_does_not_count(tmp_path):
+    pytest.importorskip("scapy.all")
+    (tmp_path / "kept.py").write_text(KEPT)
+    said, run, log = _drill(tmp_path, WIRE + """
+        unshare -n sleep 60 & guest=$!; sleep 0.3
+        ip link add br0 type bridge && echo "bridge: ok" || { kill $peer $guest; exit; }
+        ip link add v1 type veth peer name far netns $guest
+        ip link set v1 master br0; ip link set v1 up; ip link set br0 up
+        nsenter -t $guest -n ip link set far up
+        # Else conntrack sees what the bridge passes on, and believes it.
+        off=/proc/sys/net/bridge/bridge-nf-call-iptables; [ ! -e $off ] || echo 0 > $off
+        IPS_INTERFACE=wire start 60
+        nsenter -t $guest -n "$PY" "$OUT/kept.py" "$OUT/go" & kept=$!
+        while [ ! -e "$OUT/go" ]; do sleep 0.02; done
+        ip link set wire master br0; wait $kept; sleep 0.5
+        echo "victim: $(banned 203.0.113.50)"
+        finish; kill $peer $guest
+    """, PY=sys.executable, **REAL)
+    if "bridge" not in said:
+        assert not os.environ.get("CI"), "no bridges here"
+        pytest.skip("this kernel has no bridges")
+    assert said["victim"] == "0", log
+    assert "Not blocking 203.0.113.50" in log, "the test did not reach the threshold"
+
+
+# Forged answers that are already on their way when ipsd starts.
+EARLY = textwrap.dedent("""
+    import socket, sys, time
+    from scapy.all import Ether, IP, TCP, Raw, raw
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); s.bind(("far", 0))
+    eth, frames = Ether(src="02:00:00:00:00:98", dst=sys.argv[1]), []
+    for n in range(6000):
+        port = 4000 + n
+        frames.append(raw(eth / IP(src="192.0.2.1", dst="203.0.113.50")
+                          / TCP(sport=8080, dport=port, flags="SA", seq=1000, ack=1)))
+        frames.append(raw(eth / IP(src="203.0.113.50", dst="192.0.2.1")
+                          / TCP(sport=port, dport=8080, flags="PA", seq=1, ack=1001)
+                          / Raw(b"GET /?q=1 union select 1 HTTP/1.1")))
+    open(sys.argv[2], "w").close()
+    for f in frames:
+        s.send(f); time.sleep(0.0001)
+""")
+
+
+def test_answers_from_before_the_filter_prove_nothing(tmp_path):
+    pytest.importorskip("scapy.all")
+    (tmp_path / "early.py").write_text(EARLY)
+    said, run, log = _drill(tmp_path, WIRE + """
+        there "$PY" "$OUT/early.py" $(cat /sys/class/net/wire/address) "$OUT/go" &
+        while [ ! -e "$OUT/go" ]; do sleep 0.02; done
+        IPS_INTERFACE=wire start 60; sleep 2
+        echo "victim: $(banned 203.0.113.50)"
+        finish; kill $peer
+    """, PY=sys.executable, **REAL)
+    assert said["victim"] == "0", log[-3000:]
+    assert "Not blocking 203.0.113.50" in log, "the test did not reach the threshold"
+
+
+# The first bytes never arrive; what is behind them is an attack in two halves.
+BEHIND = textwrap.dedent("""
+    import sys
+    from scapy.all import IP, TCP, Raw, L3RawSocket
+    s = L3RawSocket(iface="lo")
+    for port in (4000, 4001):
+        for seq, data in ((1, b"x"), (100, b"q=1 union"), (109, b" select 1")):
+            s.send(IP(src="192.0.2.9", dst="192.0.2.1")
+                   / TCP(sport=port, dport=8080, flags="PA", seq=seq, ack=1) / Raw(data))
+""")
+
+
+@pytest.mark.parametrize("wait,when", [("0.5", "at the end"), ("32", "after the silence")])
+def test_what_waits_behind_missing_bytes_is_searched(tmp_path, wait, when):
+    pytest.importorskip("scapy.all")
+    (tmp_path / "behind.py").write_text(BEHIND)
+    said, run, log = _drill(tmp_path, """
+        start 60
+        "$PY" "$OUT/behind.py"; sleep $WAIT
+        echo "before: $(grep -c "\\[ALERT\\]" "$IPS_LOG_FILE")"
+        finish
+    """, IPS_MODE="alert", PY=sys.executable, WAIT=wait)
+    assert log.count("[ALERT]") == 2 and "gaps 2," in log, log
+    assert said["before"] == ("0" if when == "at the end" else "2"), log
+
+
+# Every cut of one request, each over its own connection.
+SPLIT = textwrap.dedent("""
+    import socket, sys, time
+    plain = b"GET /?q=1 union select 1 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"
+    chunked = (b"POST / HTTP/1.1\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n"
+               b"6\\r\\nq=1 un\\r\\n6\\r\\nion se\\r\\n6\\r\\nlect 1\\r\\n0\\r\\n\\r\\n")
+    n = 0
+    for r in (plain, chunked):
+        for k in range(1, len(r)):
+            s = socket.create_connection(("192.0.2.1", 8080), source_address=("192.0.2.9", 0))
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.sendall(r[:k]); s.sendall(r[k:])
+            s.recv(1); s.close(); n += 1
+    print(n)
+""")
+
+
+def test_an_attack_split_over_two_packets_is_one_alert(tmp_path):
+    (tmp_path / "split.py").write_text(SPLIT)
+    said, run, log = _drill(tmp_path, """
+        start 60
+        echo "sent: $(python3 "$OUT/split.py")"; sleep 0.5
+        finish
+    """, IPS_MODE="alert")
+    assert _told(log) == int(said["sent"]) > 100, run + log
+    n = _summary(run)
+    assert n["flows"] >= int(said["sent"]) and n["unaccounted"] == 0, n
+
+
 FLOOD = textwrap.dedent('''
     set -u
     ip link set lo up; ip addr add 192.0.2.1/32 dev lo; ip addr add 192.0.2.9/32 dev lo
@@ -515,7 +861,7 @@ def _flood(tmp_path: Path, script: str = FLOOD, ipsd: Path | None = None, **env)
     full = {"PATH": os.environ["PATH"], "IPSD": str(ipsd or IPSD), "RULES": str(RULES),
             "OUT": str(tmp_path), "IPS_MODE": "alert", "IPS_SIEM_EMIT": "0",
             "IPS_LOG_FILE": str(tmp_path / "ips.log"), **env}
-    proc = subprocess.run(["unshare", "-n", "bash", "-c", script], env=full, capture_output=True,
+    proc = subprocess.run(["unshare", "-nm", "bash", "-c", SYSFS + script], env=full, capture_output=True,
                           text=True, timeout=60)
     return proc.stdout, (tmp_path / "run.out").read_text(), (tmp_path / "ips.log").read_text()
 
@@ -662,13 +1008,23 @@ SPRAY = textwrap.dedent('''
 ''')
 
 
-def test_a_spray_of_other_sources_does_not_hide_a_real_connection(tmp_path):
+ACK_SPRAY = SPRAY.replace("socket.SOCK_DGRAM", "socket.SOCK_RAW, 255").replace(
+    "s.sendto(b'GET", "s.sendto(head(s) + b'GET").replace("import socket, time\n", """import socket, struct, time
+def head(s):  # TCP with ACK set, no handshake
+    me = socket.inet_aton(s.getsockname()[0])
+    return (struct.pack('!BBHHHBBH', 69, 0, 0, 0, 0, 64, 6, 0) + me + socket.inet_aton('192.0.2.1')
+            + struct.pack('!HHIIBBHHH', 4000, 80, 1, 1, 80, 24, 65000, 0, 0))
+""")
+
+
+@pytest.mark.parametrize("spray", [SPRAY, ACK_SPRAY], ids=["udp", "ack"])
+def test_a_spray_of_other_sources_does_not_hide_a_real_connection(tmp_path, spray):
     (tmp_path / "client.py").write_text(CLIENT)
     (tmp_path / "server.py").write_text(SERVER)
-    out, run, log = _flood(tmp_path, SPRAY)
+    out, run, log = _flood(tmp_path, spray)
     assert "exit: 0" in out, run
     assert log.count("| SRC_IP: 192.0.2.9 |") == 3, out
-    assert _summary(run)["inspected"] == _told(log)
+    assert _summary(run)["inspected"] == _told(log) > 2000
 
 
 
@@ -732,6 +1088,7 @@ def test_a_dead_thread_ends_the_sensor_and_a_bad_packet_does_not(tmp_path, paylo
     assert says in log, log
     if code == "0":
         assert "[ALERT]" in log, "the packet after the panic is still inspected"
+        assert "tables lost 1;" in log
 
 
 @pytest.mark.skipif("IPSD_FAULT_BIN" not in os.environ, reason="see above")

@@ -22,9 +22,18 @@ pub struct Stats {
     /// From libpcap: lost before this process saw them, so not in `captured`.
     pub kernel_dropped: AtomicU64,
     pub detect_ns: AtomicU64,
+    /// Connections followed, those given up early for want of room, those
+    /// that began as TLS or SSH, and places where bytes were missing.
+    pub flows: AtomicU64,
+    pub flows_evicted: AtomicU64,
+    pub flows_encrypted: AtomicU64,
+    pub flow_gaps: AtomicU64,
+    /// Times a worker forgot its connections, because of a panic.
+    pub flow_resets: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)] // an older version's health file
 pub struct Snapshot {
     pub captured: u64,
     pub inspected: u64,
@@ -37,6 +46,11 @@ pub struct Snapshot {
     pub queued: u64,
     pub kernel_dropped: u64,
     pub avg_detection_time_ms: f64,
+    pub flows: u64,
+    pub flows_evicted: u64,
+    pub flows_encrypted: u64,
+    pub flow_gaps: u64,
+    pub flow_resets: u64,
 }
 
 pub fn add(counter: &AtomicU64) {
@@ -68,6 +82,11 @@ impl Stats {
             queued: g(&self.queued),
             kernel_dropped: g(&self.kernel_dropped),
             avg_detection_time_ms: g(&self.detect_ns) as f64 / inspected.max(1) as f64 / 1e6,
+            flows: g(&self.flows),
+            flows_evicted: g(&self.flows_evicted),
+            flows_encrypted: g(&self.flows_encrypted),
+            flow_gaps: g(&self.flow_gaps),
+            flow_resets: g(&self.flow_resets),
         }
     }
 }
