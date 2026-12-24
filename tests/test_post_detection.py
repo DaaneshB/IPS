@@ -206,19 +206,17 @@ def test_parse_blocked_reads_the_firewalls_own_output(monkeypatch, windows,
     assert pd.parse_blocked(output) == expected
 
 
-def test_install_and_removal_specs_are_identical():
+def test_install_and_removal_specs_are_identical(monkeypatch):
     """`iptables -D` matches on the whole rule, so a removal that omits any
     part of the install spec -- the comment, a port match -- silently fails.
     """
-    import pytest as _pytest
-
-    for windows in (False,):
-        install = pd._block_command("198.51.100.4")
-        remove = pd._unblock_command("198.51.100.4")
-        assert pd.RULE_COMMENT in " ".join(install)
-        assert pd.RULE_COMMENT in " ".join(remove)
-        # The position after -I INPUT is not part of the spec -D matches on.
-        assert [install[2]] + install[4:] == remove[2:], (install, remove)
+    monkeypatch.setattr(pd, "_IS_WINDOWS", False)
+    install = pd._block_command("198.51.100.4")
+    remove = pd._unblock_command("198.51.100.4")
+    assert pd.RULE_COMMENT in " ".join(install)
+    assert pd.RULE_COMMENT in " ".join(remove)
+    # The position after -I INPUT is not part of the spec -D matches on.
+    assert [install[2]] + install[4:] == remove[2:], (install, remove)
 
 
 def test_a_failed_removal_keeps_the_address_marked_blocked(monkeypatch):

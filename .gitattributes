@@ -1,0 +1,3 @@
+# Its hash is recorded in ipsd/tests/vectors.json, so the bytes must not
+# change on Windows.
+Configurations/rules.json text eol=lf

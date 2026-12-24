@@ -92,6 +92,16 @@ fn remove(script: &mut String, ip: &IpAddr) {
     *script += &format!("delete element inet ipsd {set} {{ {ip} }}\n");
 }
 
+/// nft 1.1 prints how many elements a set holds, `size 100 # count 1`, even
+/// with `-t`. Every ban would look like a change to the table.
+fn without_counts(rules: &str) -> String {
+    let line = |l: &str| match l.split_once("# count ") {
+        Some((size, _)) if l.trim_start().starts_with("size ") => size.trim_end().to_string(),
+        _ => l.to_string(),
+    };
+    rules.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
 impl Nft {
     pub fn new(allow: &[IpNet], max: usize, runner: Arc<dyn Runner>) -> Self {
         Nft {
@@ -128,7 +138,7 @@ impl Nft {
         for set in ["allow4", "allow6"] {
             rules += &self.nft(&["-s", "list", "set", "inet", "ipsd", set], "", NFT_TIMEOUT)?;
         }
-        Ok(rules)
+        Ok(without_counts(&rules))
     }
 
     fn table(&self) -> String {
@@ -445,6 +455,18 @@ mod tests {
             let left = |t: &Instant| Some(t.saturating_duration_since(Instant::now()));
             Ok(k.bans.iter().map(|(ip, t)| (*ip, left(t))).collect())
         }
+    }
+
+    #[test]
+    fn the_number_of_bans_is_not_part_of_the_rules() {
+        // As printed by nft 1.0.9, and by 1.1.6 with one ban.
+        let old = "\tset ban4 {\n\t\tsize 100\n\t\tflags timeout\n\t}";
+        let new = "\tset ban4 {\n\t\tsize 100\t# count 1\n\t\tflags timeout\n\t}";
+        assert_eq!(without_counts(new), without_counts(old));
+        assert_ne!(without_counts(&new.replace("100", "99")), old);
+        // Only there: the same words in a rule's comment are still compared.
+        let rule = "\t\taccept comment \"# count 1\"";
+        assert_eq!(without_counts(rule), rule);
     }
 
     fn ip(n: u8) -> IpAddr {
