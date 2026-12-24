@@ -65,6 +65,9 @@ fn choice(env: Env, name: &str, default: &str, choices: &[&str]) -> anyhow::Resu
     Ok(value)
 }
 
+/// The longest that ipset takes, in seconds: 24 days.
+const MAX_BLOCK_TIMEOUT: i64 = 2_147_483;
+
 fn env_int(env: Env, name: &str, default: i64, minimum: i64) -> anyhow::Result<i64> {
     let raw = env(name).unwrap_or_else(|| default.to_string());
     let value = parse_int(&raw)
@@ -83,6 +86,17 @@ fn env_seconds(env: Env, name: &str, default: &str) -> anyhow::Result<f64> {
         anyhow::bail!("{name}={} must be a finite number >= 0", repr(&raw));
     }
     Ok(value)
+}
+
+/// `::ffff:192.0.2.0/120` names the IPv4 network 192.0.2.0/24, and IPv4
+/// packets carry IPv4 addresses.
+fn unmapped(net: IpNet) -> IpNet {
+    if let IpNet::V6(v6) = net {
+        if let (Some(v4), true) = (v6.addr().to_ipv4_mapped(), v6.prefix_len() >= 96) {
+            return Ipv4Net::new(v4, v6.prefix_len() - 96).map_or(net, IpNet::V4);
+        }
+    }
+    net
 }
 
 /// `ipaddress.ip_network(entry, strict=False)`, including the
@@ -185,7 +199,7 @@ impl Config {
                     repr(entry)
                 )
             })?;
-            allowed.push(net);
+            allowed.push(unmapped(net));
         }
         let mut allowed_nets: Vec<String> = allowed.iter().map(|n| n.to_string()).collect();
         allowed_nets.sort();
@@ -193,10 +207,20 @@ impl Config {
 
         let heartbeat_seconds = env_seconds(env, "IPS_HEARTBEAT_SECONDS", "10")?;
         let block_timeout_seconds = env_int(env, "IPS_BLOCK_TIMEOUT", 86400, 1)?;
+        if block_timeout_seconds > MAX_BLOCK_TIMEOUT {
+            anyhow::bail!(
+                "IPS_BLOCK_TIMEOUT={block_timeout_seconds} must be at most {MAX_BLOCK_TIMEOUT}"
+            );
+        }
         let block_max = env_int(env, "IPS_BLOCK_MAX", 65536, 1)?;
         let conntrack_check = choice(env, "IPS_CONNTRACK_CHECK", "auto", &["auto", "on", "off"])?;
         let decode_payloads = env("IPS_DECODE_PAYLOADS").as_deref() != Some("0");
-        let firewall = choice(env, "IPS_FIREWALL", "ipset", &["iptables", "ipset"])?;
+        let firewall = choice(
+            env,
+            "IPS_FIREWALL",
+            "ipset",
+            &["iptables", "ipset", "nftables"],
+        )?;
         let num_workers = env_int(env, "IPS_NUM_WORKERS", 1, 1)?;
         let queue_maxsize = env_int(env, "IPS_QUEUE_MAXSIZE", 10000, 1)?;
 

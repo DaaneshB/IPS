@@ -390,6 +390,18 @@ def _preflight() -> str | None:
             f"IPS_BLOCK_MAX)"
         )
 
+    if config.IPSD_ONLY_FIREWALL:
+        return (
+            f"Refusing to start.\n"
+            f"\n"
+            f"  Mode 'block' with IPS_FIREWALL=nftables, which only ipsd (the "
+            f"Rust sensor)\n"
+            f"  can do.\n"
+            f"\n"
+            f"  ipsd run               the same settings, the same rules\n"
+            f"  IPS_FIREWALL=ipset     to block with this sensor"
+        )
+
     # An interface whose name says loopback but which cannot carry captured
     # loopback traffic. Refusing beats binding to it and reporting silence:
     # on Windows this is the single most likely way to get a clean-looking

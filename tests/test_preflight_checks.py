@@ -111,3 +111,22 @@ def test_uncapped_iptables_blocking_on_a_live_interface_is_refused(monkeypatch):
     problem = sniffer._preflight()
     assert problem is not None
     assert "IPS_FIREWALL=ipset" in problem
+
+
+def test_blocking_with_ipsds_own_firewall_backend_is_refused(monkeypatch):
+    monkeypatch.setattr(config, "IPSD_ONLY_FIREWALL", True)
+    problem = sniffer._preflight()
+    assert problem is not None
+    assert "ipsd run" in problem and "IPS_FIREWALL=ipset" in problem
+
+
+def test_unblock_says_where_ipsds_own_blocks_are(monkeypatch, capsys):
+    from Handling import post_detection
+    from tools import unblock
+    monkeypatch.setattr(post_detection, "list_blocked", lambda: [])
+    monkeypatch.setattr(post_detection, "_IS_WINDOWS", False)
+    assert unblock.main(["--list"]) == 0
+    assert "ipsd unblock" in capsys.readouterr().err
+    monkeypatch.setattr(post_detection, "_IS_WINDOWS", True)
+    assert unblock.main(["--list"]) == 0
+    assert capsys.readouterr().err == ""

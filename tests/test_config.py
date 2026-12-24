@@ -552,3 +552,16 @@ def test_iptables_block_mode_on_a_live_interface_is_uncapped(reload_config):
     assert config.UNCAPPED_LIVE_BLOCKING is (config._PLATFORM != "nt")
     config = reload_config(IPS_INTERFACE="eth0", IPS_MODE="block", IPS_FIREWALL="ipset")
     assert config.UNCAPPED_LIVE_BLOCKING is False
+    assert config.IPSD_ONLY_FIREWALL is False
+
+
+def test_an_ipv4_address_written_as_ipv6_is_allowlisted_as_ipv4(reload_config):
+    config = reload_config(IPS_ALLOWED_IPS="::ffff:192.0.2.9,::ffff:198.51.100.0/120")
+    assert config.is_allowed("192.0.2.9") and config.is_allowed("198.51.100.7")
+    assert not config.is_allowed("192.0.2.10")
+
+
+def test_nftables_is_accepted_but_only_ipsd_blocks_with_it(reload_config):
+    config = reload_config(IPS_INTERFACE="lo", IPS_MODE="block", IPS_FIREWALL="nftables")
+    assert config.IPSD_ONLY_FIREWALL is (config._PLATFORM != "nt")
+    assert reload_config(IPS_MODE="alert", IPS_FIREWALL="nftables").IPSD_ONLY_FIREWALL is False

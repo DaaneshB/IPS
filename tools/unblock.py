@@ -41,6 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     if not (args.list or args.all or args.addresses):
         parser.error("give an address, --all, or --list")
 
+    if not post_detection._IS_WINDOWS:
+        # Whatever IPS_FIREWALL says here: a service has its own settings.
+        print("note: blocks in ipsd's nftables table are not shown or removed "
+              "here; use `ipsd list` and `ipsd unblock`", file=sys.stderr)
+
     try:
         blocked = post_detection.list_blocked()
     except RuntimeError as exc:

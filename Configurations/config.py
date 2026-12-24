@@ -251,7 +251,13 @@ def _allowed_networks(entries) -> list:
         if entry == "localhost":
             continue
         try:
-            nets.append(ipaddress.ip_network(entry, strict=False))
+            net = ipaddress.ip_network(entry, strict=False)
+            # ::ffff:192.0.2.0/120 names the IPv4 network 192.0.2.0/24, and
+            # IPv4 packets carry IPv4 addresses.
+            mapped = getattr(net.network_address, "ipv4_mapped", None)
+            if mapped is not None and net.prefixlen >= 96:
+                net = ipaddress.ip_network(f"{mapped}/{net.prefixlen - 96}")
+            nets.append(net)
         except ValueError:
             raise ValueError(
                 f"IPS_ALLOWED_IPS entry {entry!r} is not an IP address or "
@@ -307,8 +313,11 @@ def _env_seconds(name: str, default: float) -> float:
 
 HEARTBEAT_SECONDS = _env_seconds("IPS_HEARTBEAT_SECONDS", 10)
 
-# ipset backend only: seconds a block lasts, and the most addresses held.
+# ipset and nftables only: seconds a block lasts, and the most addresses held.
 BLOCK_TIMEOUT_SECONDS = _env_int("IPS_BLOCK_TIMEOUT", 86400, minimum=1)
+_MAX_BLOCK_TIMEOUT = 2147483  # the longest that ipset takes: 24 days
+if BLOCK_TIMEOUT_SECONDS > _MAX_BLOCK_TIMEOUT:
+    raise ValueError(f"IPS_BLOCK_TIMEOUT={BLOCK_TIMEOUT_SECONDS} must be at most {_MAX_BLOCK_TIMEOUT}")
 BLOCK_MAX = _env_int("IPS_BLOCK_MAX", 65536, minimum=1)
 
 # Before blocking on Linux, ask conntrack whether the source ever completed a
@@ -343,13 +352,17 @@ DECODE_PAYLOADS = os.environ.get("IPS_DECODE_PAYLOADS", "1") != "0"
 #             timeout and the set has a size cap, so a spray of sources
 #             cannot grow the ruleset without bound and a false positive
 #             expires on its own. Needs the `ipset` package.
+#   nftables  ipsd only: a table of its own that also holds the allowlist and
+#             is put back when something removes it. This sensor accepts the
+#             value, because both read the same settings, and refuses to
+#             block with it (sniffer._preflight).
 #
 # ipset is the default: on an internet-facing box a backend whose rules never
 # expire and have no cap grows by thousands of permanent rules a day, and
 # every packet walks the chain. iptables stays available for loopback tests
 # and hosts without ipset; block mode on a live interface refuses it (see
 # UNCAPPED_LIVE_BLOCKING below).
-_FIREWALL_CHOICES = ("iptables", "ipset")
+_FIREWALL_CHOICES = ("iptables", "ipset", "nftables")
 FIREWALL_BACKEND = os.environ.get("IPS_FIREWALL", "ipset").strip().lower()
 if FIREWALL_BACKEND not in _FIREWALL_CHOICES:
     raise ValueError(f"IPS_FIREWALL={FIREWALL_BACKEND!r} is not one of {_FIREWALL_CHOICES}")
@@ -371,6 +384,12 @@ UNCAPPED_LIVE_BLOCKING = (
     and _PLATFORM != "nt"
     and FIREWALL_BACKEND == "iptables"
     and not is_loopback_interface(INTERFACE)
+)
+# nftables is ipsd's; on Windows the setting is ignored and netsh is used.
+IPSD_ONLY_FIREWALL = (
+    MODE == "block"
+    and _PLATFORM != "nt"
+    and FIREWALL_BACKEND == "nftables"
 )
 
 # Packet-inspection worker pool and bounded hand-off queue.

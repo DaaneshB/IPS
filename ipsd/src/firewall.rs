@@ -4,12 +4,15 @@
 //! command and parsing output are pure functions, tested without a
 //! firewall; running one goes through a [`Runner`], which tests replace.
 //!
-//! Backends: ipset (Linux default, one hash:ip set per address family with a
-//! kernel-side timeout), iptables/ip6tables (`IPS_FIREWALL=iptables`), and
-//! netsh on Windows. A netsh rule survives a reboot; see the README before
+//! Backends: nftables (one table of ipsd's own, written in `nft.rs`; only
+//! listing and removal are here), ipset (the default, one hash:ip set per
+//! address family with a kernel-side timeout), iptables/ip6tables, and netsh
+//! on Windows. A netsh rule survives a reboot; see the README before
 //! blocking on Windows.
 
-use std::io::{self, Read};
+use std::collections::HashSet;
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -18,9 +21,13 @@ use std::time::{Duration, Instant};
 pub const RULE_COMMENT: &str = "IPS Block";
 pub const IPSET_V4: &str = "ips-block";
 pub const IPSET_V6: &str = "ips-block6";
+/// The sets in the table `inet ipsd`.
+pub const NFT_V4: &str = "ban4";
+pub const NFT_V6: &str = "ban6";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
+    Nftables,
     Iptables,
     Ipset,
     Netsh,
@@ -31,6 +38,8 @@ impl Backend {
     pub fn from_config(firewall: &str) -> Backend {
         if cfg!(windows) {
             Backend::Netsh
+        } else if firewall == "nftables" {
+            Backend::Nftables
         } else if firewall == "ipset" {
             Backend::Ipset
         } else {
@@ -39,13 +48,20 @@ impl Backend {
     }
 
     /// Every backend that may hold a block, this one first. A block outlives
-    /// the setting that made it, so `list` and `unblock` read both.
+    /// the setting that made it, so `list` and `unblock` read them all.
     pub fn and_others(self) -> Vec<Backend> {
+        use Backend::*;
         match self {
-            Backend::Netsh => vec![Backend::Netsh],
-            Backend::Ipset => vec![Backend::Ipset, Backend::Iptables],
-            Backend::Iptables => vec![Backend::Iptables, Backend::Ipset],
+            Netsh => vec![Netsh],
+            Nftables => vec![Nftables, Ipset, Iptables],
+            Ipset => vec![Ipset, Nftables, Iptables],
+            Iptables => vec![Iptables, Nftables, Ipset],
         }
+    }
+
+    /// Whether it holds single addresses only.
+    fn is_set(self) -> bool {
+        matches!(self, Backend::Nftables | Backend::Ipset)
     }
 }
 
@@ -106,6 +122,7 @@ pub fn block_command(b: Backend, ip: &str) -> Vec<String> {
             "action=block".into(),
             format!("remoteip={ip}"),
         ],
+        Backend::Nftables => unreachable!("nft.rs writes the nftables bans"),
         Backend::Ipset => s(&["ipset", "add", set_name(ip), ip, "-exist"]),
         Backend::Iptables => {
             let spec = rule_spec(ip);
@@ -133,6 +150,7 @@ pub fn check_command(b: Backend, ip: &str) -> Vec<String> {
                 format!("name={}", rule_name(ip)),
             ]
         }
+        Backend::Nftables => unreachable!("nft.rs checks the nftables bans"),
         Backend::Ipset => s(&["ipset", "test", set_name(ip), ip]),
         Backend::Iptables => {
             let mut cmd = vec![iptables(ip).to_string(), "-C".into()];
@@ -152,6 +170,11 @@ pub fn unblock_command(b: Backend, ip: &str) -> Vec<String> {
             "rule".into(),
             format!("name={}", rule_name(ip)),
         ],
+        Backend::Nftables => {
+            let set = if is_v6(ip) { NFT_V6 } else { NFT_V4 };
+            let element = format!("{{ {ip} }}");
+            s(&["nft", "delete", "element", "inet", "ipsd", set, &element])
+        }
         Backend::Ipset => s(&["ipset", "del", set_name(ip), ip]),
         Backend::Iptables => {
             let mut cmd = vec![iptables(ip).to_string(), "-D".into()];
@@ -162,7 +185,7 @@ pub fn unblock_command(b: Backend, ip: &str) -> Vec<String> {
 }
 
 /// `198.51.100.4/32`, as iptables prints it, without the full-length prefix.
-fn host(address: &str) -> &str {
+pub fn host(address: &str) -> &str {
     let full = if is_v6(address) { "/128" } else { "/32" };
     address.strip_suffix(full).unwrap_or(address)
 }
@@ -173,11 +196,8 @@ fn host(address: &str) -> &str {
 pub fn unblock_commands(b: Backend, ip: &str) -> Vec<Vec<String>> {
     b.and_others()
         .into_iter()
-        .filter(|b| *b != Backend::Ipset || !host(ip).contains('/'))
-        .map(|b| match b {
-            Backend::Ipset => unblock_command(b, host(ip)),
-            _ => unblock_command(b, ip),
-        })
+        .filter(|b| !b.is_set() || !host(ip).contains('/'))
+        .map(|b| unblock_command(b, if b.is_set() { host(ip) } else { ip }))
         .collect()
 }
 
@@ -193,6 +213,10 @@ pub fn list_commands(b: Backend) -> Vec<Vec<String>> {
             "rule",
             "name=all",
         ])],
+        Backend::Nftables => [NFT_V4, NFT_V6]
+            .iter()
+            .map(|set| s(&["nft", "-j", "list", "set", "inet", "ipsd", set]))
+            .collect(),
         Backend::Ipset => vec![
             s(&["ipset", "list", IPSET_V4]),
             s(&["ipset", "list", IPSET_V6]),
@@ -248,11 +272,30 @@ pub fn ipset_setup_commands(ip: &str, timeout: i64, maxelem: i64) -> [Vec<String
     [create, check, insert]
 }
 
+/// The members of one set, from `nft -j list set`, and how long each has left.
+pub fn parse_nft(json: &str) -> Result<Vec<(IpAddr, Option<Duration>)>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("cannot read nft's list: {e}"))?;
+    let mut found = Vec::new();
+    for part in v["nftables"].as_array().into_iter().flatten() {
+        for e in part["set"]["elem"].as_array().into_iter().flatten() {
+            // A bare address, or one wrapped together with its timeout.
+            let ip = e.as_str().or_else(|| e["elem"]["val"].as_str());
+            let ip = ip.and_then(|ip| ip.parse().ok());
+            let ip = ip.ok_or_else(|| format!("cannot read nft's list: {e}"))?;
+            let left = e["elem"]["expires"].as_u64().map(Duration::from_secs);
+            found.push((ip, left));
+        }
+    }
+    Ok(found)
+}
+
 /// Addresses this IPS blocked, read back from the firewall's own output.
 pub fn parse_blocked(output: &str, netsh: bool) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     let mut add = |a: &str| {
-        if !a.is_empty() && !found.iter().any(|f| f == a) {
+        if !a.is_empty() && seen.insert(a.to_string()) {
             found.push(a.to_string());
         }
     };
@@ -291,31 +334,40 @@ pub fn parse_blocked(output: &str, netsh: bool) -> Vec<String> {
     found
 }
 
-/// `conntrack -L` for the flow that carried the detection. Mirrors
-/// `post_detection.conntrack_command`: without the ports, any flow from the
-/// address counted, and the operator's own address always has one, so
-/// spoofed ACKs "from" it could get the operator firewalled off the box.
-pub fn conntrack_command(ip: &str, src_port: Option<u16>, dst_port: Option<u16>) -> Vec<String> {
-    let mut cmd = if is_v6(ip) {
-        s(&["conntrack", "-L", "-f", "ipv6", "-p", "tcp", "-s", ip])
-    } else {
-        s(&["conntrack", "-L", "-p", "tcp", "-s", ip])
-    };
-    if let Some(p) = src_port {
-        cmd.extend(["--sport".to_string(), p.to_string()]);
-    }
-    if let Some(p) = dst_port {
-        cmd.extend(["--dport".to_string(), p.to_string()]);
-    }
-    cmd
+/// One lookup of the exact connection that carried the detection. Without
+/// the ports, any flow from the address counted, and the operator's own
+/// address always has one, so spoofed ACKs "from" it could get the operator
+/// firewalled off the box. The Python sensor asks with `-L`, which walks the
+/// kernel's whole table.
+pub fn conntrack_command(ip: &str, src_port: u16, dst: &str, dst_port: u16) -> Vec<String> {
+    let (sport, dport) = (src_port.to_string(), dst_port.to_string());
+    s(&[
+        "conntrack",
+        "-G",
+        "-p",
+        "tcp",
+        "-s",
+        ip,
+        "-d",
+        dst,
+        "--sport",
+        &sport,
+        "--dport",
+        &dport,
+    ])
 }
 
 /// conntrack TCP states that do not prove a completed handshake.
-const PRE_HANDSHAKE: [&str; 4] = ["NONE", "SYN_SENT", "SYN_SENT2", "SYN_RECV"];
+///
+/// CLOSE is one of them, ASSURED or not. A forger who sends a SYN and then
+/// bare ACKs with guessed numbers gets the entry to ESTABLISHED and ASSURED
+/// within some 70,000 packets, because conntrack accepts a wide window of
+/// them; the host knows better and answers with a RST, which makes it CLOSE.
+const PRE_HANDSHAKE: [&str; 5] = ["NONE", "SYN_SENT", "SYN_SENT2", "SYN_RECV", "CLOSE"];
 
-/// Whether `conntrack -L` output holds a TCP flow past the handshake. Any
+/// Whether conntrack's output holds a TCP flow past the handshake. Any
 /// later state counts, TIME_WAIT included (a short request is often over by
-/// the time the blocker looks; so does CLOSE), but only with `[ASSURED]`: with
+/// the time the blocker looks), but only with `[ASSURED]`: with
 /// the default nf_conntrack_tcp_loose=1 a lone mid-stream ACK is picked up as
 /// ESTABLISHED, so the state alone is not proof. The kernel's RST to a forged
 /// ACK does not set ASSURED.
@@ -331,14 +383,20 @@ pub fn handshake_in(output: &str) -> bool {
     })
 }
 
-/// Text in a failed removal that means "there was nothing to remove".
-pub fn means_absent(text: &str) -> bool {
-    let t = text.to_lowercase();
+/// A tool's failure that means "there is nothing there": no such rule, set or
+/// table, or a kernel without nftables, which cannot be holding a ban.
+fn means_absent(tool: &str, out: &Output) -> bool {
+    let t = format!("{}{}", out.stderr, out.stdout).to_lowercase();
+    if tool == "nft" {
+        return t.contains("no such file or directory") || t.contains("not supported");
+    }
     [
         "no rules match",
         "does a matching rule exist",
         "it's not added",
         "does not exist",
+        // ip6tables on a machine without IPv6.
+        "address family not supported",
     ]
     .iter()
     .any(|m| t.contains(m))
@@ -353,19 +411,34 @@ pub struct Output {
 
 /// Runs a command. Replaced in tests so nothing touches a real firewall.
 pub trait Runner: Send + Sync {
-    fn run(&self, cmd: &[String], timeout: Duration) -> io::Result<Output>;
+    /// Run it with `input` on its standard input.
+    fn feed(&self, cmd: &[String], input: &str, timeout: Duration) -> io::Result<Output>;
+
+    fn run(&self, cmd: &[String], timeout: Duration) -> io::Result<Output> {
+        self.feed(cmd, "", timeout)
+    }
 }
 
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
-    fn run(&self, cmd: &[String], timeout: Duration) -> io::Result<Output> {
+    fn feed(&self, cmd: &[String], input: &str, timeout: Duration) -> io::Result<Output> {
         let mut child = Command::new(&cmd[0])
             .args(&cmd[1..])
-            .stdin(Stdio::null())
+            .stdin(if input.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let input = input.to_string();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(input.as_bytes());
+            });
+        }
         // Read both pipes on their own threads: a listing longer than the
         // pipe buffer would otherwise block the child and look like a hang.
         let mut out = child.stdout.take().expect("piped");
@@ -381,6 +454,9 @@ impl Runner for SystemRunner {
             b
         });
         let start = Instant::now();
+        // Most of them take a millisecond or two, and conntrack runs once
+        // for every block, so look often at first.
+        let mut pause = Duration::from_micros(200);
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break st;
@@ -393,7 +469,8 @@ impl Runner for SystemRunner {
                     format!("{} timed out", cmd[0]),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(5));
         };
         Ok(Output {
             code: status.code().unwrap_or(-1),
@@ -405,92 +482,124 @@ impl Runner for SystemRunner {
 
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What `list_blocked` found, and what it could not read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub found: Vec<String>,
+    /// Backends that may hold more.
+    pub unread: Vec<String>,
+}
+
 /// Addresses currently blocked by rules this IPS installed, in any backend.
 ///
 /// A set that was never created is empty, and a tool that is not installed
-/// cannot be holding a block. Anything else that stops a required listing is
-/// an error, and so is finding no firewall tool at all.
-pub fn list_blocked(b: Backend, runner: &dyn Runner) -> Result<Vec<String>, String> {
-    let mut found: Vec<String> = Vec::new();
+/// cannot be holding a block. Any other failure is reported beside what the
+/// other backends hold. No firewall tool at all is an error.
+pub fn list_blocked(b: Backend, runner: &dyn Runner) -> Result<Listing, String> {
+    let mut list = Listing::default();
+    let mut seen = HashSet::new();
+    let mut missing = None;
     let mut looked = false;
-    let mut missing = String::new();
-    let commands = b
-        .and_others()
-        .into_iter()
-        .flat_map(|b| list_commands(b).into_iter().enumerate());
-    for (i, cmd) in commands {
-        let out = match runner.run(&cmd, LIST_TIMEOUT) {
-            Ok(o) => o,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                missing = format!("{}: {e}", cmd[0]);
+    for held_by in b.and_others() {
+        for cmd in list_commands(held_by) {
+            let out = match runner.run(&cmd, LIST_TIMEOUT) {
+                Ok(o) => o,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    missing = Some(format!("{}: {e}", cmd[0]));
+                    continue;
+                }
+                Err(e) => {
+                    looked = true;
+                    list.unread.push(format!("{}: {e}", cmd[0]));
+                    continue;
+                }
+            };
+            looked = true;
+            if out.code != 0 {
+                if !means_absent(&cmd[0], &out) {
+                    list.unread.push(why(&cmd[0], &out));
+                }
                 continue;
             }
-            Err(e) if i == 0 => return Err(format!("could not read firewall rules: {e}")),
-            Err(_) => continue,
-        };
-        looked |= out.code == 0 || i == 0;
-        if out.code != 0 {
-            if i == 0 && !means_absent(&format!("{}{}", out.stderr, out.stdout)) {
-                let why = if out.stderr.trim().is_empty() {
-                    &out.stdout
-                } else {
-                    &out.stderr
-                };
-                return Err(format!(
-                    "could not read firewall rules (exit {}): {}",
-                    out.code,
-                    why.trim()
-                ));
-            }
-            continue;
-        }
-        for a in parse_blocked(&out.stdout, b == Backend::Netsh) {
-            if !found.iter().any(|f| host(f) == host(&a)) {
-                found.push(a);
+            let members: Vec<String> = if held_by == Backend::Nftables {
+                match parse_nft(&out.stdout) {
+                    Ok(bans) => bans.into_iter().map(|(ip, _)| ip.to_string()).collect(),
+                    Err(e) => {
+                        list.unread.push(e);
+                        continue;
+                    }
+                }
+            } else {
+                parse_blocked(&out.stdout, b == Backend::Netsh)
+            };
+            for a in members {
+                if seen.insert(host(&a).to_string()) {
+                    list.found.push(a);
+                }
             }
         }
     }
-    if !looked {
-        return Err(format!("could not read firewall rules: {missing}"));
+    match missing {
+        Some(m) if !looked => Err(format!("could not read firewall rules: {m}")),
+        _ => Ok(list),
     }
-    Ok(found)
 }
 
-/// Remove one block from whichever backend holds it. Ok(true): a rule went
-/// away; Ok(false): there was none.
+/// A failed tool's own words, on one line.
+fn why(tool: &str, out: &Output) -> String {
+    let text = match out.stderr.trim() {
+        "" => out.stdout.trim(),
+        text => text,
+    };
+    let first = text.lines().next().unwrap_or("");
+    format!("{tool} (exit {}): {first}", out.code)
+}
+
+/// Empty every set at once, for `unblock --all`: one command per address
+/// takes minutes for a full set. What this could not remove is still listed
+/// afterwards, so its result is not needed.
+pub fn empty_sets(runner: &dyn Runner) {
+    for set in [NFT_V4, NFT_V6] {
+        let cmd = s(&["nft", "flush", "set", "inet", "ipsd", set]);
+        let _ = runner.run(&cmd, LIST_TIMEOUT);
+    }
+    for set in [IPSET_V4, IPSET_V6] {
+        let _ = runner.run(&s(&["ipset", "flush", set]), LIST_TIMEOUT);
+    }
+}
+
+/// Remove one block from every backend that holds it. Ok(true): a rule went
+/// away; Ok(false): there was none. An error: one of them may still hold it.
 pub fn unblock(b: Backend, ip: &str, runner: &dyn Runner) -> Result<bool, String> {
     let mut removed = false;
     let mut looked = false;
+    let mut problems: Vec<String> = Vec::new();
     let mut missing = String::new();
     for cmd in unblock_commands(b, ip) {
-        let out = match runner.run(&cmd, LIST_TIMEOUT) {
-            Ok(o) => o,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                missing = format!("{}: {e}", cmd[0]);
-                continue;
+        match runner.run(&cmd, LIST_TIMEOUT) {
+            Ok(o) => {
+                looked = true;
+                removed |= o.code == 0;
+                if o.code != 0 && !means_absent(&cmd[0], &o) {
+                    problems.push(why(&cmd[0], &o));
+                }
             }
-            Err(e) => return Err(format!("could not remove the rule: {e}")),
-        };
-        looked = true;
-        if out.code == 0 {
-            removed = true;
-        } else if !means_absent(&format!("{}{}", out.stderr, out.stdout)) {
-            let why = if out.stderr.trim().is_empty() {
-                &out.stdout
-            } else {
-                &out.stderr
-            };
-            return Err(format!(
-                "failed to remove the rule for {ip} (exit {}): {}",
-                out.code,
-                why.trim()
-            ));
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing = format!("{}: {e}", cmd[0]),
+            Err(e) => problems.push(format!("{}: {e}", cmd[0])),
         }
     }
-    if !looked {
-        return Err(format!("could not remove the rule: {missing}"));
+    if !looked && problems.is_empty() {
+        problems.push(missing);
     }
-    Ok(removed)
+    if problems.is_empty() {
+        return Ok(removed);
+    }
+    let so_far = if removed {
+        "one rule removed, but "
+    } else {
+        ""
+    };
+    Err(format!("{ip}: {so_far}{}", problems.join("; ")))
 }
 
 #[cfg(test)]
@@ -537,12 +646,8 @@ mod tests {
         assert_eq!(check.join(" "), "iptables -C INPUT -m set --match-set ips-block src -j DROP -m comment --comment IPS Block");
         assert_eq!(insert.join(" "), "iptables -I INPUT 1 -m set --match-set ips-block src -j DROP -m comment --comment IPS Block");
         assert_eq!(
-            conntrack_command("2001:db8::4", None, None).join(" "),
-            "conntrack -L -f ipv6 -p tcp -s 2001:db8::4"
-        );
-        assert_eq!(
-            conntrack_command("192.0.2.4", Some(40000), Some(80)).join(" "),
-            "conntrack -L -p tcp -s 192.0.2.4 --sport 40000 --dport 80"
+            conntrack_command("192.0.2.4", 40000, "192.0.2.1", 80).join(" "),
+            "conntrack -G -p tcp -s 192.0.2.4 -d 192.0.2.1 --sport 40000 --dport 80"
         );
     }
 
@@ -550,7 +655,7 @@ mod tests {
     struct Fake(Vec<(&'static str, i32, &'static str)>);
 
     impl Runner for Fake {
-        fn run(&self, cmd: &[String], _: Duration) -> io::Result<Output> {
+        fn feed(&self, cmd: &[String], _: &str, _: Duration) -> io::Result<Output> {
             let hit = self.0.iter().find(|(tool, _, _)| *tool == cmd[0]);
             let (_, code, text) = hit.ok_or(io::ErrorKind::NotFound)?;
             Ok(Output {
@@ -569,19 +674,45 @@ mod tests {
         const NO_SET: &str = "The set with the given name does not exist";
         let old = Fake(vec![("ipset", 1, NO_SET), ("iptables", 0, RULE)]);
         assert_eq!(
-            list_blocked(Backend::Ipset, &old).unwrap(),
+            list_blocked(Backend::Ipset, &old).unwrap().found,
             ["198.51.100.4/32"]
         );
         assert_eq!(unblock(Backend::Ipset, "198.51.100.4", &old), Ok(true));
         // No ipset installed at all: the same answer.
         let no_ipset = Fake(vec![("iptables", 0, RULE)]);
-        assert_eq!(list_blocked(Backend::Ipset, &no_ipset).unwrap().len(), 1);
+        assert_eq!(
+            list_blocked(Backend::Ipset, &no_ipset).unwrap().found.len(),
+            1
+        );
         // Nothing ever blocked is an empty list; no firewall tool is an error.
         let clean = Fake(vec![("ipset", 1, NO_SET), ("iptables", 0, "")]);
-        assert!(list_blocked(Backend::Ipset, &clean).unwrap().is_empty());
+        assert_eq!(
+            list_blocked(Backend::Ipset, &clean).unwrap(),
+            Listing::default()
+        );
         assert!(list_blocked(Backend::Ipset, &Fake(vec![])).is_err());
+        // Nor does a tool that hangs, or one whose answer makes no sense.
+        struct Hangs;
+        impl Runner for Hangs {
+            fn feed(&self, _: &[String], _: &str, _: Duration) -> io::Result<Output> {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        assert!(!list_blocked(Backend::Ipset, &Hangs)
+            .unwrap()
+            .unread
+            .is_empty());
+        let junk = Fake(vec![("nft", 0, "junk")]);
+        assert_eq!(
+            list_blocked(Backend::Nftables, &junk).unwrap().unread.len(),
+            2
+        );
         // A network is never handed to `ipset del`.
         assert_eq!(unblock_commands(Backend::Ipset, "198.51.100.0/24").len(), 1);
+        assert_eq!(
+            unblock_commands(Backend::Nftables, "2001:db8::4")[0].join(" "),
+            "nft delete element inet ipsd ban6 { 2001:db8::4 }"
+        );
         assert_eq!(
             unblock_commands(Backend::Ipset, "198.51.100.4/32")[0],
             s(&["ipset", "del", IPSET_V4, "198.51.100.4"])
@@ -591,8 +722,43 @@ mod tests {
             ("ipset", 1, "Kernel error: Operation not permitted"),
             ("iptables", 0, ""),
         ]);
-        assert!(list_blocked(Backend::Ipset, &denied).is_err());
+        assert_eq!(
+            list_blocked(Backend::Ipset, &denied).unwrap().unread.len(),
+            2
+        );
         assert!(unblock(Backend::Ipset, "198.51.100.4", &denied).is_err());
+        let denied = Fake(vec![("nft", 1, "Error: Operation not permitted")]);
+        assert_eq!(
+            list_blocked(Backend::Nftables, &denied)
+                .unwrap()
+                .unread
+                .len(),
+            2
+        );
+        // One backend that cannot be read hides nothing of the others.
+        let mixed = Fake(vec![
+            ("ipset", 1, "Cannot open session"),
+            ("iptables", 0, RULE),
+        ]);
+        let list = list_blocked(Backend::Nftables, &mixed).unwrap();
+        assert_eq!((list.found.len(), list.unread.len()), (1, 2));
+    }
+
+    #[test]
+    fn nft_lists_are_read() {
+        let json = r#"{"nftables": [{"metainfo": {"version": "1.0.9"}}, {"set": {"family": "inet",
+            "name": "ban4", "table": "ipsd", "type": "ipv4_addr", "flags": ["timeout"], "elem": [
+            "192.0.2.4", {"elem": {"val": "192.0.2.9", "timeout": 3600, "expires": 3599}}]}}]}"#;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            parse_nft(json).unwrap(),
+            [
+                (ip("192.0.2.4"), None),
+                (ip("192.0.2.9"), Some(Duration::from_secs(3599)))
+            ]
+        );
+        assert!(parse_nft(r#"{"nftables": [{"set": {"elem": ["x"]}}]}"#).is_err());
+        assert!(parse_nft("Error").is_err());
     }
 
     #[test]
@@ -622,7 +788,7 @@ mod tests {
         let closed = "tcp      6 9 CLOSE src=192.0.2.9 dst=192.0.2.1 sport=1 dport=80 [ASSURED]\n";
         assert!(!handshake_in(loose));
         assert!(!handshake_in(rst));
-        assert!(handshake_in(closed));
+        assert!(!handshake_in(closed), "a forger can get this far");
         let syn = "tcp      6 100 SYN_SENT src=192.0.2.9 dst=192.0.2.1\ntcp 6 50 SYN_RECV src=x\n";
         assert!(handshake_in(est));
         assert!(handshake_in(tw));

@@ -15,11 +15,12 @@
 #     -e IPS_INTERFACE=eth0 -e IPS_MODE=alert \
 #     -v ipsd-log:/var/log/ipsd ipsd
 #
-# NET_RAW captures; NET_ADMIN lets it run iptables/ipset/conntrack against
-# the HOST's firewall (that is what --network host shares). The process is
+# NET_RAW captures; NET_ADMIN lets it run nft and conntrack against the
+# HOST's firewall (that is what --network host shares). The process is
 # not root: the binary carries the two capabilities as file capabilities,
 # and ipsd hands them to the firewall tools it runs (src/caps.rs). Undo
-# blocks from the host with `docker exec ipsd ipsd unblock --all`.
+# blocks from the host with `docker exec ipsd ipsd unblock --all`, before you
+# remove the container: they are the host's and stay.
 #
 # Ubuntu 24.04 for both stages, pinned by digest (read from the registry on
 # 2026-12-14; the tag is a comment for humans). Ubuntu rather than the
@@ -47,9 +48,11 @@ COPY ipsd/src ./src
 RUN cargo build --release --locked --features live --bin ipsd
 
 FROM ${UBUNTU}
-# libcap2-bin for setcap only; removed again in the same layer.
+# iptables and ipset: the other backends, and `ipsd unblock` for blocks an
+# older ipsd made with them. libcap2-bin is for setcap only; removed again in
+# the same layer.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libpcap0.8t64 iptables ipset conntrack libcap2-bin \
+ && apt-get install -y --no-install-recommends libpcap0.8t64 nftables conntrack iptables ipset libcap2-bin \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --no-create-home --shell /usr/sbin/nologin ipsd \
  && install -d -o ipsd -g ipsd /var/log/ipsd \
@@ -64,7 +67,7 @@ RUN setcap cap_net_admin,cap_net_raw+eip /usr/local/bin/ipsd \
 USER ipsd
 ENV IPS_MODE=alert \
     IPS_LOG_FILE=/var/log/ipsd/ips_events.log \
-    IPS_FIREWALL=ipset
+    IPS_FIREWALL=nftables
 VOLUME /var/log/ipsd
 ENTRYPOINT ["/usr/local/bin/ipsd"]
 CMD ["run", "--rules", "/etc/ipsd/rules.json"]

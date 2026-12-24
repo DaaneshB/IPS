@@ -168,7 +168,8 @@ measured the same way.
 `ipsd/` is a Rust rewrite of the sensor, built beside the Python one and
 held to it by tests. It reads the same `IPS_*` variables, writes the same
 ALERT and BLOCK lines and SIEM messages, and makes the same block decisions
-(proven source, block-action rule, threshold, allowlist, conntrack check).
+(proven source, block-action rule, threshold, allowlist). How it blocks is
+its own; see "How ipsd blocks" below.
 It has not yet run on the VPS; until it has (plan Run 3), the Python sensor
 is the reference.
 
@@ -186,8 +187,8 @@ python tools/ips_eval.py run --engine ipsd --pcap eval-out\evasion.pcap
 Live, on Linux (the honeypot VPS):
 
 ```bash
-sudo IPS_INTERFACE=eth0 IPS_MODE=alert ./ipsd/target/release/ipsd run
-ipsd status                # exit code 0 working, 1 losing packets, 2 stopped or silent
+sudo IPS_INTERFACE=eth0 IPS_MODE=alert IPS_FIREWALL=nftables ./ipsd/target/release/ipsd run
+ipsd status                # exit code 0 working, 1 losing packets or blocks, 2 stopped or silent
 ipsd list                  # what this IPS has blocked
 ipsd unblock --all         # undo it
 ```
@@ -196,7 +197,7 @@ It does not need root. `ipsd/deploy/ipsd.service` runs it as its own user
 with only `CAP_NET_RAW` (block mode also needs `CAP_NET_ADMIN`; the file says
 where); `ipsd/Dockerfile` runs it as its own user in a container (`docker build -f ipsd/Dockerfile -t ipsd .` from this
 directory; the run command is at the top of the file). Both start in alert
-mode and use the ipset backend.
+mode and use the nftables backend.
 
 What it reports, in `ips_events.log`:
 
@@ -229,15 +230,59 @@ installed. In alert mode the network capabilities are dropped as well. In
 block mode they are kept for the firewall tools, so there a taken-over ipsd
 could still open a new raw socket.
 
+### How ipsd blocks (`IPS_FIREWALL=nftables`)
+
+Use this one on the VPS. ipsd owns one table, `inet ipsd`, and nothing else
+in the firewall:
+
+- **A ban drops everything from that address**, before Docker's port mapping
+  and including connections already open. It ends after `IPS_BLOCK_TIMEOUT`.
+  At `IPS_BLOCK_MAX` the ban closest to its end makes room.
+- **The allowlist is in the kernel too**, ahead of the bans.
+- **`[BLOCK] Blocked IP: x` means the kernel took it.** A failure is
+  `[ERROR] Failed to block IP: x: why`, counts in the health line, and the
+  source's next hit after 2 seconds tries again.
+- **If something flushes the firewall**, the table and every ban are back
+  within 10 seconds, with a warning in the log. The table is ipsd's alone:
+  whatever you change or add in it is undone the same way, except bans. A ban
+  you remove (`ipsd unblock x`) stays removed once ipsd has noticed, which
+  takes up to 10 seconds; flush the firewall before that and it comes back.
+  A ban you add with `nft` yourself is lost at the next repair.
+- **Bans survive a restart of ipsd, not a reboot.** They also stay when you
+  go back to alert mode or remove the container: run `ipsd unblock --all`
+  first, or `nft delete table inet ipsd` afterwards.
+- **An address you allowlist is let out at the next start** in block mode, of
+  bans made with the older backends too.
+- **The source must have a real connection.** ipsd asks conntrack about the
+  exact connection that matched. No answer means no block, and block mode
+  does not start if conntrack does not work, so `IPS_CONNTRACK_CHECK=auto`
+  means `on` here, with every Linux backend. The kernel must be tracking
+  connections: this backend makes it, with the others some rule of yours has
+  to (ufw's do).
+- **An attacker who resets the connection right behind the attack is not
+  blocked**, only logged (`Not blocking x`). A connection that was reset
+  proves nothing, because a forger can bring conntrack's entry that far
+  without ever hearing from this host. A client that reads the answer first
+  is slower than ipsd's check.
+- **The SIEM socket carries the decision.** `blocked` in a pushed message is
+  sent before the firewall has answered. The log has the result.
+
+Moving from ipset: install `nftables`, set `IPS_FIREWALL=nftables`, restart.
+Bans made with ipset keep working until they end, and `ipsd list` and
+`ipsd unblock` cover every backend. The empty set and its rule in INPUT stay
+until a reboot and do no harm. To go back, set `IPS_FIREWALL=ipset`,
+restart, and run `nft delete table inet ipsd`.
+
 What is tested, and how:
 
 - `tests/test_rust_parity.py`: identical events to the Python sensor on
   every rule and a set of edge packets, and identical configuration and
   refusals for a table of environments. Skips when `ipsd` is not built.
 - `tests/test_ipsd_live.py`: against a real kernel, in throwaway network
-  namespaces -- capture, block (iptables and ipset), the next connection
-  dropped, `list`, `unblock`; alert mode installs nothing; conntrack-on
-  refuses without conntrack; floods, VLAN tags, IPv6 extension headers and
+  namespaces -- capture, block (nftables, ipset and iptables), the next connection
+  dropped, `list`, `unblock`; alert mode installs nothing; block mode
+  does not start without its tools; a flushed firewall, a tool that fails or
+  hangs, a restart and forged packets; floods, VLAN tags, IPv6 extension headers and
   fragments, with counters that add up; and blocking as an unprivileged user
   with the two capabilities. With `IPSD_FAULT_BIN` set to a build with
   `--features live,fault` it also kills each kind of thread in turn. Needs Linux and root;
@@ -251,8 +296,7 @@ What is tested, and how:
 When `rules.json` changes, regenerate the matcher vectors with
 `python -m tools.export_matcher_vectors`.
 
-KNOWN LIMITATIONS: IPv6 blocking is implemented (ip6tables, the
-`ips-block6` set) but the namespace test skips it where the kernel has no
+KNOWN LIMITATIONS: IPv6 blocking is implemented (in every backend) but the namespace test skips it where the kernel has no
 IPv6, as the development container's did. Windows live capture builds
 against the Npcap SDK and has not been run; Windows blocking (netsh) is
 ported but untested. The systemd unit has run in a systemd container, with
@@ -341,8 +385,8 @@ Watch what it *would* have blocked for a while. Only then switch
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `IPS_ALLOWED_IPS` | loopback | Addresses or CIDR networks never blocked (`203.0.113.7,198.51.100.0/24`). A malformed entry refuses to start. |
-| `IPS_FIREWALL` | `ipset` | `iptables`: one DROP rule per address (`ip6tables` for IPv6), permanent until `tools/unblock.py`. `ipset`: addresses go into the `ips-block` / `ips-block6` sets behind one DROP rule each, expire after `IPS_BLOCK_TIMEOUT` seconds (86400) and are capped at `IPS_BLOCK_MAX` (65536). Needs the `ipset` package. |
-| `IPS_CONNTRACK_CHECK` | `auto` | Before blocking, ask conntrack whether the source completed a TCP handshake with this host. `auto` checks when `conntrack` is installed, `on` refuses to block without it, `off` skips it. |
+| `IPS_FIREWALL` | `ipset` | `iptables`: one DROP rule per address (`ip6tables` for IPv6), permanent until `tools/unblock.py`. `ipset`: addresses go into the `ips-block` / `ips-block6` sets behind one DROP rule each, expire after `IPS_BLOCK_TIMEOUT` seconds (86400) and are capped at `IPS_BLOCK_MAX` (65536). Needs the `ipset` package. `nftables`: ipsd only, see "How ipsd blocks"; the Python sensor refuses to block with it. |
+| `IPS_CONNTRACK_CHECK` | `auto` | Before blocking, ask conntrack whether the source completed a TCP handshake with this host. `auto` checks when `conntrack` is installed, `on` refuses to block without it, `off` skips it. ipsd treats `auto` as `on`. |
 | `IPS_DECODE_PAYLOADS` | `1` | Also match the payload percent-decoded once, as the SIEM does. `0` matches raw bytes only. |
 
 Only a TCP segment from a completed handshake (ACK set, SYN clear) can lead
@@ -350,10 +394,10 @@ to a block; a match on a bare SYN or on UDP is logged and sent to the SIEM
 but never blocked, because its source address proves nothing. With the
 conntrack check on top, a spoofed source cannot get an address blocked.
 
-On the VPS: `apt install conntrack ipset`, put your admin IP in
-`IPS_ALLOWED_IPS`, and keep the default `IPS_FIREWALL=ipset` so a source spray
-cannot grow the ruleset without bound; block mode refuses the uncapped
-iptables backend on a live interface.
+On the VPS put your admin IP in `IPS_ALLOWED_IPS`. With ipsd: `apt install
+conntrack nftables` and `IPS_FIREWALL=nftables`. With the Python sensor: `apt
+install conntrack ipset` and the default `IPS_FIREWALL=ipset`. Block mode
+refuses the uncapped iptables backend on a live interface.
 
 ### Finding the interface name
 
@@ -371,6 +415,9 @@ python tools/unblock.py 198.51.100.4       # remove one
 python tools/unblock.py --all              # remove every rule it installed
 python tools/unblock.py --all --dry-run    # print the commands only
 ```
+
+This tool knows ipset, iptables and netsh. Blocks that ipsd made in its
+nftables table are shown by `ipsd list` and removed by `ipsd unblock`.
 
 Rules are read back from the firewall itself, not from process memory, since
 they outlive the process that installed them — which is the reason this

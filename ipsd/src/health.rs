@@ -15,6 +15,7 @@ pub const EVERY: Duration = Duration::from_secs(60);
 pub const STALE_AFTER_MS: i64 = 180_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)] // the file may be an older version's
 pub struct Health {
     pub time_ms: i64,
     pub uptime_s: u64,
@@ -35,6 +36,11 @@ pub struct Health {
     pub log_lines_lost_now: u64,
     pub siem_dropped: u64,
     pub blocked: usize,
+    /// Not blocked: no completed connection, or the firewall did not take it.
+    pub blocks_refused: u64,
+    pub blocks_failed: u64,
+    pub blocks_failed_now: u64,
+    pub firewall_unchecked_now: u64,
     pub stopped: bool,
 }
 
@@ -58,6 +64,15 @@ impl Health {
                 self.alerts_untold_now
             ));
         }
+        if self.blocks_failed_now > 0 {
+            p.push(format!("{} block(s) failed", self.blocks_failed_now));
+        }
+        if self.firewall_unchecked_now > 0 {
+            p.push(format!(
+                "{} check(s) of the firewall failed",
+                self.firewall_unchecked_now
+            ));
+        }
         p
     }
 
@@ -73,7 +88,7 @@ impl Health {
             "Health: {state}; mode {} on {}; rules {} ({}); captured {}, inspected {}, empty {}, \
              other {}, waiting {}; not inspected: kernel {}, queue {}, panics {}, fragments {}, \
              unparsed {}; alerts written {}, folded {} into {} lines, untold {}; log lines lost {}; SIEM dropped {}; \
-             blocked {}; up {}s",
+             blocked {}, refused {}, failed {}; up {}s",
             self.mode,
             self.interface,
             self.rules,
@@ -95,6 +110,8 @@ impl Health {
             self.log_lines_lost,
             self.siem_dropped,
             self.blocked,
+            self.blocks_refused,
+            self.blocks_failed,
             self.uptime_s,
         )
     }
@@ -123,7 +140,7 @@ pub fn hash(bytes: &[u8]) -> String {
 }
 
 /// What `ipsd status` prints, and its exit code: 0 working, 1 working but
-/// losing packets, log lines or alerts, 2 stopped, silent or never started. Only 2
+/// losing packets, log lines, alerts or blocks, 2 stopped, silent or never started. Only 2
 /// is a reason to restart it.
 pub fn status(path: &Path, now_ms: i64) -> (String, u8) {
     let health = match read(path) {
@@ -230,6 +247,20 @@ mod tests {
                     ..ok.clone()
                 },
                 "not in the log",
+            ),
+            (
+                Health {
+                    blocks_failed_now: 1,
+                    ..ok.clone()
+                },
+                "block(s) failed",
+            ),
+            (
+                Health {
+                    firewall_unchecked_now: 1,
+                    ..ok.clone()
+                },
+                "of the firewall failed",
             ),
         ] {
             assert_eq!(h.problems().len(), 1);

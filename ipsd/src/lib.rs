@@ -10,6 +10,8 @@
 //! * [`packet`]    -- `Handling.sniffer.extract_packet`
 //! * [`events`]    -- the ALERT log line, the SIEM message, the ips-eval event
 //!
+//! [`nft`] has no counterpart there: the nftables backend is ipsd's own.
+//!
 //! The Python sensor stays the reference until the Rust one produces the
 //! same events on the same traffic (`ips-eval`, `tests/test_rust_parity.py`).
 
@@ -32,6 +34,7 @@ pub mod health;
 pub mod lockdown;
 pub mod logger;
 pub mod matcher;
+pub mod nft;
 pub mod normalize;
 pub mod packet;
 pub mod pyfmt;

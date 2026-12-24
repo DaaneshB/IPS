@@ -23,6 +23,7 @@ use crate::normalize::decode_ignore;
 pub struct Extracted {
     pub payload: String,
     pub src_ip: String,
+    pub dst_ip: String,
     pub src_port: u16,
     pub dst_port: u16,
     /// TCP with ACK set and SYN clear: the handshake completed, so an
@@ -168,6 +169,7 @@ impl From<Packet<'_>> for Extracted {
         Extracted {
             payload: decode_ignore(p.payload),
             src_ip: p.src.to_string(),
+            dst_ip: p.dst.to_string(),
             src_port: p.src_port,
             dst_port: p.dst_port,
             blockable: p.blockable,

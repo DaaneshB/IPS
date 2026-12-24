@@ -242,10 +242,10 @@ def test_a_picked_up_flow_without_assured_is_not_proof():
     reset = ("tcp      6 9 CLOSE src=192.0.2.53 dst=198.51.100.1 "
              "sport=40000 dport=80 src=198.51.100.1 dst=192.0.2.53\n")
     assert pd.handshake_in(reset) is False
-    # A real short request that ended in a RST keeps ASSURED (seen live).
+    # ASSURED too, once a forger has guessed an ACK inside conntrack's window.
     closed = ("tcp      6 9 CLOSE src=192.0.2.53 dst=198.51.100.1 "
               "sport=40000 dport=80 [ASSURED]\n")
-    assert pd.handshake_in(closed) is True
+    assert pd.handshake_in(closed) is False
 
 
 def test_the_block_carries_ports_to_the_check(monkeypatch):

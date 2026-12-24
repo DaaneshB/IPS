@@ -114,9 +114,29 @@ pub fn wide_filters(bpf: &str) -> [String; 2] {
 
 const MAX_TAGGED_PORTS: usize = 100;
 
+/// Hold the low descriptor numbers, so that the capture gets a high one. The
+/// firewall tools inherit the filter in lockdown.rs, which goes by number,
+/// and their own sockets take the lowest numbers.
+#[cfg(target_os = "linux")]
+fn hold_low_descriptors() -> Result<Vec<std::fs::File>, String> {
+    use std::os::fd::AsRawFd;
+    let mut held = Vec::new();
+    loop {
+        let f = std::fs::File::open("/dev/null")
+            .map_err(|e| format!("ipsd needs a limit of 256 open files (ulimit -n): {e}"))?;
+        let last = f.as_raw_fd() >= 100;
+        held.push(f);
+        if last {
+            return Ok(held);
+        }
+    }
+}
+
 /// Open the device and install the filter. Separate from `start` so a bad
 /// interface or filter is a startup refusal, not a dead capture thread.
 pub fn open(interface: &str, bpf: &str) -> Result<Opened, String> {
+    #[cfg(target_os = "linux")]
+    let _held = hold_low_descriptors()?;
     let mut cap = pcap::Capture::from_device(interface)
         .map_err(|e| e.to_string())?
         .promisc(false)
@@ -300,7 +320,15 @@ fn fault(sensor: &Sensor, payload: &[u8]) {
         std::thread::sleep(Duration::from_secs(1));
     }
     if let (true, Some(b)) = (payload.starts_with(b"KILL-BLOCKER"), &sensor.blocker) {
-        b.block("192.0.2.66", "KILL-BLOCKER", 80, 0.0, None);
+        b.block(crate::blocker::Request {
+            ip: "192.0.2.66".into(),
+            attack: "KILL-BLOCKER".into(),
+            port: 80,
+            response_time: 0.0,
+            dst: "192.0.2.1".into(),
+            src_port: 1,
+            asked: std::time::Instant::now(),
+        });
     }
     if let (true, Some(s)) = (payload.starts_with(b"KILL-SIEM"), &sensor.siem) {
         s.emit(serde_json::json!({"payload": "KILL-SIEM"}));

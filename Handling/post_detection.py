@@ -247,8 +247,12 @@ def _ensure_ipset(ip_address, runner=None):
 # conntrack confirmation
 # ---------------------------------------------------------------------------
 
-#: conntrack TCP states that do not prove a completed handshake.
-_PRE_HANDSHAKE = {"NONE", "SYN_SENT", "SYN_SENT2", "SYN_RECV"}
+#: conntrack TCP states that do not prove a completed handshake. CLOSE is one
+#: of them, ASSURED or not: a forger who sends a SYN and then bare ACKs with
+#: guessed numbers gets the entry to ESTABLISHED and ASSURED, because
+#: conntrack accepts a wide window of them; the host knows better and answers
+#: with a RST, which makes it CLOSE.
+_PRE_HANDSHAKE = {"NONE", "SYN_SENT", "SYN_SENT2", "SYN_RECV", "CLOSE"}
 _conntrack_warned = False
 
 
@@ -276,7 +280,7 @@ def conntrack_command(ip_address, src_port=None, dst_port=None):
 def handshake_in(output):
     """Whether `conntrack -L` output holds a TCP flow past the handshake.
 
-    Any later state counts, TIME_WAIT and CLOSE included (a short HTTP
+    Any later state counts, TIME_WAIT included (a short HTTP
     request is often over by the time the blocker looks), but only with
     [ASSURED]. With the default nf_conntrack_tcp_loose=1 a lone mid-stream
     ACK is picked up as ESTABLISHED, so the state on its own is not proof;

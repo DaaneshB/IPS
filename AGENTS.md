@@ -39,6 +39,9 @@ This repo is the signature-based intrusion prevention sensor in a three-repo SOC
    both, and `tests/test_rust_parity.py` (needs `cargo build --release` in
    `ipsd/`) must pass. After `rules.json` changes, regenerate
    `ipsd/tests/vectors.json` with `python -m tools.export_matcher_vectors`.
+   What happens after the decision to block is not covered by this rule:
+   the nftables backend, the retry of a failed block and the health line are
+   ipsd's alone.
 
 ## Safe data
 

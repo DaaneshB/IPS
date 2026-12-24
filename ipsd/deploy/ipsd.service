@@ -13,7 +13,11 @@
 # CAP_NET_ADMIN on the two capability lines below. `ipsd status` says how it
 # is doing. Undo every block with `ipsd unblock --all`.
 #
-# The VPS needs: apt install libpcap0.8 iptables ipset conntrack
+# The VPS needs: apt install libpcap0.8 nftables conntrack
+#
+# Blocks live in ipsd's own nftables table (nft list table inet ipsd). They
+# survive a restart of ipsd, also into alert mode, and not a reboot.
+# `ipsd unblock --all` lifts them, and those an older ipsd made with ipset.
 
 [Unit]
 Description=ipsd signature IPS (Rust)
@@ -30,7 +34,7 @@ AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
 NoNewPrivileges=yes
 Environment=IPS_MODE=alert
-Environment=IPS_FIREWALL=ipset
+Environment=IPS_FIREWALL=nftables
 Environment=IPS_LOG_FILE=/var/log/ipsd/ips_events.log
 LogsDirectory=ipsd
 ExecStart=/usr/local/bin/ipsd run --rules /etc/ipsd/rules.json
@@ -39,7 +43,7 @@ RestartSec=5
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# iptables-nft and ipset talk netlink; conntrack too.
+# nft and conntrack talk netlink.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 
 [Install]

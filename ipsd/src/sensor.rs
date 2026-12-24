@@ -13,7 +13,7 @@
 //!   order, so alert-only rules and unproven sources never advance it.
 
 use crate::alertgate::AlertGate;
-use crate::blocker::Blocker;
+use crate::blocker::{Blocker, Request};
 use crate::config::Config;
 use crate::decide::{decide, Decision};
 use crate::events::{alert_line, repeat_line, siem_message};
@@ -126,17 +126,22 @@ impl Sensor {
             matched.iter().any(|r| r.may_block()),
         );
         // Evaluated once: should_block advances the window.
-        let blocked = decision == Decision::Count && self.threshold.should_block(&item.src_ip);
-        if blocked {
-            if let Some(b) = &self.blocker {
-                b.block(
-                    &item.src_ip,
-                    &matched[0].name,
-                    item.dst_port,
-                    seconds,
-                    Some(item.src_port),
-                );
-            }
+        let blocked = decision == Decision::Count && {
+            let reached = self.threshold.should_block(&item.src_ip);
+            // It got there before, and the firewall did not take it.
+            let owed = (self.blocker.as_ref()).is_some_and(|b| b.core.take_owed(&item.src_ip));
+            reached || owed
+        };
+        if let Some(b) = self.blocker.as_ref().filter(|_| blocked) {
+            b.block(Request {
+                ip: item.src_ip.clone(),
+                attack: matched[0].name.clone(),
+                port: item.dst_port,
+                response_time: seconds,
+                dst: item.dst_ip.clone(),
+                src_port: item.src_port,
+                asked: Instant::now(),
+            });
         }
         // `blocked` is the decision: the firewall's answer comes later, and
         // a failure is logged as ERROR by the blocker. An allowlisted source
@@ -223,6 +228,7 @@ mod tests {
             payload: payload.into(),
             src_ip: ip.into(),
             src_port: 40000,
+            dst_ip: "192.0.2.1".into(),
             dst_port: 80,
             blockable,
         }
@@ -253,6 +259,19 @@ mod tests {
         assert!(s.process(&pkt("203.0.113.9", SQLI, true)).blocked);
         s.blocker.as_ref().unwrap().flush(Duration::from_secs(2));
         assert_eq!(installs(&f), 1);
+    }
+
+    #[test]
+    fn a_block_that_failed_is_tried_again_on_a_later_hit() {
+        let (s, f) = sensor(&[("IPS_MODE", "block")], vec![("iptables", 1, "")]);
+        let hit = || s.process(&pkt("203.0.113.9", SQLI, true)).blocked;
+        assert_eq!((0..5).filter(|_| hit()).count(), 1);
+        s.blocker.as_ref().unwrap().flush(Duration::from_secs(2));
+        assert!(!hit(), "not for every packet");
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(hit(), "the next hit, not five more");
+        s.blocker.as_ref().unwrap().flush(Duration::from_secs(2));
+        assert_eq!(installs(&f), 2);
     }
 
     #[test]

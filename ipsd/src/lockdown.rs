@@ -8,8 +8,8 @@
 //!
 //! In alert mode the sensor starts no programs, so the calls that could pass
 //! the descriptor to another process are refused altogether. In block mode
-//! iptables, ipset and conntrack are children that inherit the filter and
-//! need sendmsg for netlink, so there it is refused on the descriptor only.
+//! nft, conntrack and the like are children that inherit the filter and need
+//! sendmsg for netlink, so there it is refused on the descriptor only.
 
 use std::io::{Error, Result};
 use std::os::fd::RawFd;

@@ -74,7 +74,7 @@ fn refuse_uncapped_iptables(interface: &str) -> String {
         "Refusing to start.\n\n  Mode 'block' with IPS_FIREWALL=iptables on interface {interface:?}.\n\n\
          Each block would be a permanent INPUT rule with no timeout and no cap.\n\
          On an internet-facing host that is thousands of rules a day.\n\n\
-         \x20 IPS_FIREWALL=ipset   (apt install ipset; IPS_BLOCK_TIMEOUT, IPS_BLOCK_MAX)"
+         \x20 IPS_FIREWALL=nftables   (apt install nftables; IPS_BLOCK_TIMEOUT, IPS_BLOCK_MAX)"
     )
 }
 
@@ -149,6 +149,8 @@ struct Reporter {
     last: Snapshot,
     last_log_lost: u64,
     last_untold: u64,
+    last_blocks_failed: u64,
+    last_unchecked: u64,
     save_failed: bool,
 }
 
@@ -159,6 +161,10 @@ impl Reporter {
             let g = sensor.gate.lock().unwrap_or_else(|e| e.into_inner());
             (g.written, g.repeat_lines, g.folded, g.untold)
         };
+        let blocks = sensor.blocker.as_ref().map(|b| &b.core);
+        let refused = blocks.map_or(0, |c| c.refused.load(Ordering::Relaxed));
+        let failed = blocks.map_or(0, |c| c.failed.load(Ordering::Relaxed));
+        let unchecked = blocks.map_or(0, |c| c.unchecked.load(Ordering::Relaxed));
         let h = Health {
             time_ms: chrono::Local::now().timestamp_millis(),
             uptime_s: self.started.elapsed().as_secs(),
@@ -179,12 +185,18 @@ impl Reporter {
                 .siem
                 .as_ref()
                 .map_or(0, |s| s.dropped.load(Ordering::Relaxed)),
-            blocked: sensor.blocker.as_ref().map_or(0, |b| b.core.blocked_now()),
+            blocked: blocks.map_or(0, |c| c.blocked_now()),
+            blocks_refused: refused,
+            blocks_failed: failed,
+            blocks_failed_now: failed.saturating_sub(self.last_blocks_failed),
+            firewall_unchecked_now: unchecked.saturating_sub(self.last_unchecked),
             stopped,
         };
         self.last = packets;
         self.last_log_lost = log_lost;
         self.last_untold = untold;
+        self.last_blocks_failed = failed;
+        self.last_unchecked = unchecked;
         let level = if h.problems().is_empty() {
             "INFO"
         } else {
@@ -291,15 +303,25 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     let logger = Arc::new(Logger::new(Some(cfg.log_file.clone()), true));
     let backend = Backend::from_config(&cfg.firewall);
     let blocker = (cfg.mode == "block").then(|| {
-        Blocker::start(Core::new(
+        Core::new(
             backend,
             &cfg.conntrack_check,
             cfg.block_timeout_seconds,
             cfg.block_max,
             Arc::new(SystemRunner),
             logger.clone(),
-        ))
+        )
     });
+    if let Some(Err(why)) = blocker.as_ref().map(|core| core.prepare(&cfg.allowed)) {
+        complain!("Refusing to start.\n\n  Mode 'block', but {why}");
+        logger.event(
+            "ERROR",
+            &format!("Failed to block: {}", why.replace("\n ", "")),
+            Fields::default(),
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let blocker = blocker.map(Blocker::start);
     let siem = Siem::start(
         cfg.siem_emit,
         &cfg.siem_host,
@@ -328,8 +350,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             "Response: BLOCK -- detections install firewall rules. Undo with: ipsd unblock --all",
         );
     } else {
-        logger
-            .info("Response: ALERT only -- detections are logged, no firewall rules are installed");
+        logger.info(
+            "Response: ALERT only -- detections are logged, no firewall rules are installed. \
+             Blocks from an earlier run stay until they end or: ipsd unblock --all",
+        );
     }
     logger.info(locked);
     if unresolved {
@@ -375,6 +399,8 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         last: Snapshot::default(),
         last_log_lost: 0,
         last_untold: 0,
+        last_blocks_failed: 0,
+        last_unchecked: 0,
         save_failed: false,
     };
     let sensor = Arc::new(Sensor::new(cfg, blocker, siem, logger.clone())?);
@@ -451,7 +477,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     let alive_failure = running.shutdown(Duration::from_secs(2));
     let failure = failure.or(alive_failure);
     if let Some(b) = &sensor.blocker {
-        b.stop(Duration::from_secs(5));
+        b.stop(Duration::from_secs(1));
     }
     if let Some(s) = &sensor.siem {
         s.stop(Duration::from_secs(2));
