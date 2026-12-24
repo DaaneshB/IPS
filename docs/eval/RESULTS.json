@@ -1,0 +1,53 @@
+{
+  "counts": {
+    "attack-vectors": [
+      77,
+      78
+    ],
+    "benign-holdout": [
+      62,
+      1800
+    ],
+    "benign-regression": [
+      0,
+      2000
+    ],
+    "benign-simulator": [
+      0,
+      8
+    ],
+    "benign-vectors": [
+      0,
+      71
+    ],
+    "evasion": [
+      232,
+      315
+    ],
+    "evasion/double-encoded": [
+      27,
+      63
+    ],
+    "evasion/percent-encoded": [
+      62,
+      63
+    ],
+    "evasion/plain": [
+      62,
+      63
+    ],
+    "evasion/split-segments": [
+      19,
+      63
+    ],
+    "evasion/upper-case": [
+      62,
+      63
+    ],
+    "rule-coverage": [
+      302,
+      302
+    ]
+  },
+  "label": "ipsd steps 0 to 2 (2026-12-23)"
+}

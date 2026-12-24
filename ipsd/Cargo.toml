@@ -1,0 +1,59 @@
+[package]
+name = "ipsd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Rust IPS sensor, built beside the Python one and held to the same output"
+license = "MIT"
+
+[lib]
+# The detection core: rules, normalisation, matching, config. The binary is
+# a thin layer over it, so tests and benchmarks exercise the same code.
+name = "ips_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ipsd"
+path = "src/main.rs"
+
+[dependencies]
+# Same algorithm as the Python sensor's pyahocorasick automaton.
+aho-corasick = "1.1"
+percent-encoding = "2.3"
+# Unicode full case folding, which is what Python's str.casefold() does.
+# std's to_lowercase() is not the same: it leaves U+00DF (sharp s) and the long s alone,
+# so "union ſelect" would match in Python and not here.
+caseless = "0.2"
+ipnet = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+# Offline replay needs no libpcap: a pure-Rust pcap reader and packet parser.
+pcap-file = "2"
+etherparse = "0.16"
+# The ALERT line carries a local timestamp, as the Python sensor's does.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Live capture: libpcap on Linux, Npcap on Windows (the SDK to build,
+# the driver to run). Optional so the offline replay builds anywhere;
+# build the sensor with `cargo build --release --features live`.
+pcap = { version = "2", optional = true }
+# "termination": SIGTERM too, which is how systemd and docker stop a service.
+ctrlc = { version = "3", optional = true, features = ["termination"] }
+
+[target.'cfg(unix)'.dependencies]
+# poll(2) on the capture fd: see capture.rs for why the read timeout is not enough.
+libc = { version = "0.2", optional = true }
+
+[features]
+default = []
+live = ["dep:pcap", "dep:ctrlc", "dep:libc"]
+# Test only: payloads that kill a thread, for tests/test_ipsd_live.py. Never ship it.
+fault = []
+
+[dev-dependencies]
+base64 = "0.22"
+
+[profile.release]
+lto = true
+codegen-units = 1

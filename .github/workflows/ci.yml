@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  # --------------------------------------------------------------------------
+  # The Python sensor's suite, then the Rust sensor held to it.
+  #
+  # ipsd is built before pytest runs, so tests/test_rust_parity.py compares
+  # the two sensors here instead of skipping. On a developer machine without
+  # cargo it skips; in CI a skip would hide a divergence, so the job checks
+  # the binary exists before testing.
+  #
+  # Windows: ipsd's replay reads pcap files with a pure-Rust parser, so
+  # neither job needs libpcap or the Npcap SDK. Live capture (plan phase 6)
+  # will, and will add that step.
+  # --------------------------------------------------------------------------
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      # Linux gets libpcap below; there the filter tests must not skip.
+      IPS_REQUIRE_PCAP: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: libpcap, and the firewall tools the live tests drive
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev nftables ipset conntrack
+
+      - run: pip install -e ".[dev]"
+
+      # Linux builds the full sensor (--features live: libpcap capture).
+      # Windows builds replay only: live capture there needs the Npcap SDK,
+      # which this job does not install.
+      - name: ipsd (fmt, clippy, unit and matcher-vector tests, release build)
+        working-directory: ipsd
+        shell: bash
+        run: |
+          FEATURES=$([ "$RUNNER_OS" = Linux ] && echo "--features live" || true)
+          cargo fmt --check
+          cargo clippy --all-targets --release $FEATURES -- -D warnings
+          cargo test --release $FEATURES
+          cargo build --release $FEATURES
+
+      - name: ipsd was built (parity tests must not skip)
+        shell: bash
+        run: test -x ipsd/target/release/ipsd || test -f ipsd/target/release/ipsd.exe
+
+      - name: Python suite, including Rust parity
+        run: python -m pytest -q
+
+      # A second build whose threads can be killed by a test packet.
+      - name: ipsd with fault injection, and the root-only lockdown test
+        if: runner.os == 'Linux'
+        working-directory: ipsd
+        run: |
+          cargo build --release --features live,fault --target-dir target/fault
+          # sudo changes HOME, which is where rustup looks for its toolchains.
+          sudo -E env "PATH=$PATH" IPSD_TEST_AS_ROOT=1 \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            cargo test --release --features live --target-dir target/root --test lockdown
+
+      # Root, in throwaway network namespaces: capture, block, list and
+      # unblock against a real kernel, as root and as an unprivileged user
+      # with capabilities. They skip without root, so they run separately.
+      - name: ipsd against a real kernel (network namespaces)
+        if: runner.os == 'Linux'
+        run: >
+          sudo -E env "PATH=$PATH" IPSD_TEST_AS_ROOT=1 "IPSD_FAULT_BIN=$PWD/ipsd/target/fault/release/ipsd"
+          python -m pytest -q -rs tests/test_ipsd_live.py
+
+      - name: Matcher vectors are current for rules.json
+        run: python -m tools.export_matcher_vectors --check

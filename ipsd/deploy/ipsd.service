@@ -1,0 +1,50 @@
+# ipsd as a systemd service, not as root.
+#
+#   install -m 0755 target/release/ipsd /usr/local/bin/ipsd
+#   install -D -m 0644 ../Configurations/rules.json /etc/ipsd/rules.json
+#   useradd --system --no-create-home --shell /usr/sbin/nologin ipsd
+#   install -m 0644 deploy/ipsd.service /etc/systemd/system/ipsd.service
+#   systemctl edit ipsd        # set IPS_INTERFACE, and IPS_ALLOWED_IPS for your own address
+#   systemctl enable --now ipsd
+#   journalctl -u ipsd -f
+#
+# It starts in alert mode. Switch to block only after watching what it alerts
+# on: IPS_MODE=block, IPS_CONFIRM_BLOCK=1 on a non-loopback interface, and
+# CAP_NET_ADMIN on the two capability lines below. `ipsd status` says how it
+# is doing. Undo every block with `ipsd unblock --all`.
+#
+# The VPS needs: apt install libpcap0.8 nftables conntrack
+#
+# Blocks live in ipsd's own nftables table (nft list table inet ipsd). They
+# survive a restart of ipsd, also into alert mode, and not a reboot.
+# `ipsd unblock --all` lifts them, and those an older ipsd made with ipset.
+
+[Unit]
+Description=ipsd signature IPS (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ipsd
+Group=ipsd
+# To open the capture; in alert mode ipsd gives it up right after. Blocking
+# also needs CAP_NET_ADMIN, for the firewall tools: add it to both lines.
+# Ambient, so those tools inherit it; bounded, so nothing gets more.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+Environment=IPS_MODE=alert
+Environment=IPS_FIREWALL=nftables
+Environment=IPS_LOG_FILE=/var/log/ipsd/ips_events.log
+LogsDirectory=ipsd
+ExecStart=/usr/local/bin/ipsd run --rules /etc/ipsd/rules.json
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# nft and conntrack talk netlink.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+
+[Install]
+WantedBy=multi-user.target

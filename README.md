@@ -60,10 +60,33 @@ Detects and blocks 30+ attack patterns including:
 - Persistent file logging for threat intelligence analysis
 
 ### Performance Metrics & Monitoring
-- Real-time throughput calculation (packets/second)
+- Real-time throughput calculation (packets/second), recomputed on a wall-clock
+  interval and decaying to zero when traffic stops, so the number answers "is
+  this sensor still receiving?" rather than reporting whatever it last saw
 - Detection latency tracking (milliseconds)
 - Pre-formatted statistics summary on shutdown
 - Performance optimization via selective packet storage
+
+### Bounded threshold state
+
+Per-source threshold counters are capped (`ThresholdTracker.MAX_TRACKED`,
+default 50,000). Source addresses come off the wire and are trivially spoofed,
+so without a cap an attacker could spray random sources and exhaust the
+sensor's memory — defeating the IPS with the very traffic it exists to catch.
+Measured before the cap: 200,000 spoofed sources retained 200,000 entries and
+145 MB, in 0.7 s.
+
+Eviction is singletons-first, then least-recently-seen, so a sprayer's one-hit
+entries go before an address that is actually attacking. At the default cap a
+persistent attacker still trips the threshold at every attacker-to-spray ratio
+tested (down to 1 in 500).
+
+**The limit, stated plainly:** an attacker whose hit rate is far below the rate
+at which the cap is churning will have their counter evicted between hits and
+will not be blocked. This is inherent to bounding the state at all. It is made
+observable rather than silent — `evictions` in `get_stats()` climbs under that
+condition, and a spike there is itself the detection signal. Alert on
+`evictions`, not only on blocks.
 
 
 ### Packet Processing Pipeline
@@ -86,11 +109,320 @@ Detects and blocks 30+ attack patterns including:
 The detection engine, configuration loader, metrics, and response logic are
 covered by a pytest suite that runs without root or a live interface:
 
-```
-pip install -r REQUIREMENTS.txt
+```powershell
+.\.venv\Scripts\Activate.ps1      # created by ..\scripts\setup-venvs.ps1
 pytest
 ```
 
+This project has its own virtual environment at `IPS/.venv`, separate from
+the other two in the workspace, so a dependency it fails to declare shows up
+here rather than being silently satisfied by a neighbour. To build it from
+scratch:
+
+```powershell
+cd ..; .\scripts\setup-venvs.ps1     # all three projects
+```
+
+or by hand:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r REQUIREMENTS.txt
+```
+
+`pyahocorasick` is listed but optional -- the matcher falls back to a naive
+scan without it. **Live packet capture additionally needs
+[Npcap](https://npcap.com); the test suite and the dashboard do not**, since
+they read logs and synthetic traffic rather than an interface.
+
+
+## Measuring detection (`ips-eval`)
+
+`ips-eval` replays a labelled pcap corpus through the sensor's own packet
+extraction and matcher, offline, and reports detection and false-positive
+counts with 95% intervals plus throughput. It forces alert mode, turns the
+SIEM hook off and logs to a temporary file, so it never touches the firewall.
+
+```powershell
+python tools/ips_eval.py baseline     # build the corpus, measure, write docs/EVAL_BASELINE.md
+python tools/ips_eval.py build --check
+```
+
+The corpus is built from the SIEM repository checked out beside this one
+(rule test vectors, `samples/benign*.log`) plus `rules.json`, into
+`eval-out/` (not committed). Every corpus is synthetic and the baseline says
+so next to each number. `docs/eval/MANIFEST.json` pins the inputs and the
+pcaps by SHA-256; when a rule or corpus changes, a test fails until the
+baseline is re-measured, so every detection change is reported against the
+previous numbers. [`docs/EVAL_BASELINE.md`](docs/EVAL_BASELINE.md) holds the
+current ones.
+
+`ips-eval run --pcap FILE` writes one JSON event per inspected packet and
+`ips-eval score` scores them; any sensor that writes that format can be
+measured the same way.
+
+
+## The Rust sensor (`ipsd/`)
+
+`ipsd/` is a Rust rewrite of the sensor, built beside the Python one and
+held to it by tests. It reads the same `IPS_*` variables, writes the same
+ALERT and BLOCK lines and SIEM messages, and makes the same block decisions
+(proven source, block-action rule, threshold, allowlist). How it blocks is
+its own; see "How ipsd blocks" below.
+It has not yet run on the VPS; until it has (plan Run 3), the Python sensor
+is the reference.
+
+```powershell
+cd ipsd
+cargo build --release                    # replay only: builds anywhere
+cargo build --release --features live    # + live capture: libpcap (Linux) or the Npcap SDK (Windows)
+cargo test --release
+cd ..
+.\ipsd\target\release\ipsd replay --pcap eval-out\attack-vectors.pcap --events - --log alerts.log
+.\ipsd\target\release\ipsd config --dump
+python tools/ips_eval.py run --engine ipsd --pcap eval-out\evasion.pcap
+```
+
+Live, on Linux (the honeypot VPS):
+
+```bash
+sudo IPS_INTERFACE=eth0 IPS_MODE=alert IPS_FIREWALL=nftables ./ipsd/target/release/ipsd run
+ipsd status                # exit code 0 working, 1 losing packets or blocks, 2 stopped or silent
+ipsd list                  # what this IPS has blocked
+ipsd unblock --all         # undo it
+```
+
+It does not need root. `ipsd/deploy/ipsd.service` runs it as its own user
+with only `CAP_NET_RAW` (block mode also needs `CAP_NET_ADMIN`; the file says
+where); `ipsd/Dockerfile` runs it as its own user in a container (`docker build -f ipsd/Dockerfile -t ipsd .` from this
+directory; the run command is at the top of the file). Both start in alert
+mode and use the nftables backend.
+
+What it reports, in `ips_events.log`:
+
+- **Every packet has one counter**: inspected, empty, other protocol,
+  fragment, unparsed, dropped at the queue, or lost to a panic. Packets the
+  kernel dropped are shown beside them. Queue, kernel and panic losses raise
+  `NOT INSPECTED: n packet(s)` within 5 seconds.
+- **`Health: ...` once a minute**, at the start and at the end: mode,
+  interface, rules and their hash, all the counters. The same facts go to
+  `<log file>.health`, which `ipsd status` reads.
+- **At most 200 ALERT lines a second.** For one source, port and set of rules
+  the first 10 are written, then one line a minute says how many more there
+  were. UDP and TCP without ACK have their own half of that, so a flood of
+  forged UDP does not push out attacks over TCP. A flood of forged TCP ACK
+  packets still can. What no line mentions is counted as `untold`, and the
+  health line turns into a WARNING. The block threshold
+  and the SIEM socket still get every hit.
+- **At 512 MB the file takes no more alerts** until something rotates it;
+  health lines still fit. `deploy/honeypot-vps.sh` sets that up on the VPS.
+  Anywhere else, give logrotate the file (`daily`, `maxsize 200M`, `create`),
+  and a container `--log-opt max-size=50m` for its copy on stdout.
+
+If any of its threads dies the process ends with exit code 3, so the service
+manager restarts it. A packet that crashes the parser or the matcher costs
+that packet only.
+
+On Linux the capture socket is receive-only: a seccomp filter refuses every
+call that could send on it, and ipsd does not start if the filter cannot be
+installed. In alert mode the network capabilities are dropped as well. In
+block mode they are kept for the firewall tools, so there a taken-over ipsd
+could still open a new raw socket.
+
+### How ipsd blocks (`IPS_FIREWALL=nftables`)
+
+Use this one on the VPS. ipsd owns one table, `inet ipsd`, and nothing else
+in the firewall:
+
+- **A ban drops everything from that address**, before Docker's port mapping
+  and including connections already open. It ends after `IPS_BLOCK_TIMEOUT`.
+  At `IPS_BLOCK_MAX` the ban closest to its end makes room.
+- **The allowlist is in the kernel too**, ahead of the bans.
+- **`[BLOCK] Blocked IP: x` means the kernel took it.** A failure is
+  `[ERROR] Failed to block IP: x: why`, counts in the health line, and the
+  source's next hit after 2 seconds tries again.
+- **If something flushes the firewall**, the table and every ban are back
+  within 10 seconds, with a warning in the log. The table is ipsd's alone:
+  whatever you change or add in it is undone the same way, except bans. A ban
+  you remove (`ipsd unblock x`) stays removed once ipsd has noticed, which
+  takes up to 10 seconds; flush the firewall before that and it comes back.
+  A ban you add with `nft` yourself is lost at the next repair.
+- **Bans survive a restart of ipsd, not a reboot.** They also stay when you
+  go back to alert mode or remove the container: run `ipsd unblock --all`
+  first, or `nft delete table inet ipsd` afterwards.
+- **An address you allowlist is let out at the next start** in block mode, of
+  bans made with the older backends too.
+- **The source must have a real connection.** ipsd asks conntrack about the
+  exact connection that matched. No answer means no block, and block mode
+  does not start if conntrack does not work, so `IPS_CONNTRACK_CHECK=auto`
+  means `on` here, with every Linux backend. The kernel must be tracking
+  connections: this backend makes it, with the others some rule of yours has
+  to (ufw's do).
+- **An attacker who resets the connection right behind the attack is not
+  blocked**, only logged (`Not blocking x`). A connection that was reset
+  proves nothing, because a forger can bring conntrack's entry that far
+  without ever hearing from this host. A client that reads the answer first
+  is slower than ipsd's check.
+- **The SIEM socket carries the decision.** `blocked` in a pushed message is
+  sent before the firewall has answered. The log has the result.
+
+Moving from ipset: install `nftables`, set `IPS_FIREWALL=nftables`, restart.
+Bans made with ipset keep working until they end, and `ipsd list` and
+`ipsd unblock` cover every backend. The empty set and its rule in INPUT stay
+until a reboot and do no harm. To go back, set `IPS_FIREWALL=ipset`,
+restart, and run `nft delete table inet ipsd`.
+
+What is tested, and how:
+
+- `tests/test_rust_parity.py`: identical events to the Python sensor on
+  every rule and a set of edge packets, and identical configuration and
+  refusals for a table of environments. Skips when `ipsd` is not built.
+- `tests/test_ipsd_live.py`: against a real kernel, in throwaway network
+  namespaces -- capture, block (nftables, ipset and iptables), the next connection
+  dropped, `list`, `unblock`; alert mode installs nothing; block mode
+  does not start without its tools; a flushed firewall, a tool that fails or
+  hangs, a restart and forged packets; floods, VLAN tags, IPv6 extension headers and
+  fragments, with counters that add up; and blocking as an unprivileged user
+  with the two capabilities. With `IPSD_FAULT_BIN` set to a build with
+  `--features live,fault` it also kills each kind of thread in turn. Needs Linux and root;
+  skips everywhere else, so it never touches a developer machine's
+  firewall.
+- `ips-eval baseline` replays every evaluation corpus through `ipsd` when it
+  is built and records whether the events matched.
+- `ipsd/tests/lockdown.rs`: every way to send on a real capture socket is
+  refused, and what the sensor needs still works. Needs root.
+
+When `rules.json` changes, regenerate the matcher vectors with
+`python -m tools.export_matcher_vectors`.
+
+KNOWN LIMITATIONS: IPv6 blocking is implemented (in every backend) but the namespace test skips it where the kernel has no
+IPv6, as the development container's did. Windows live capture builds
+against the Npcap SDK and has not been run; Windows blocking (netsh) is
+ported but untested. The systemd unit has run in a systemd container, with
+the settings of `deploy/honeypot-vps.sh`, not on a VPS.
+
+KNOWN DIFFERENCE: the Python sensor inspects a payload only when scapy
+leaves it undissected (`Raw`). On a port where scapy has a dissector (DNS,
+SMB, NTP, ...) and the bytes parse as that protocol, Python skips it and
+`ipsd` inspects it. No port in `rules.json` is affected today.
+Counting, alert folding, health lines and the receive-only socket are in
+`ipsd` alone; none of them changes what is detected.
+
+Only `ipsd` captures VLAN-tagged frames, IPv6 packets with extension headers
+and later fragments; the Python sensor's filter leaves them out.
+
+Rules are not compiled for 443, 636 and 8443, where the payload is normally
+encrypted and a match is chance. On 22 only the banner rules (`SSH-...`)
+remain. If something speaks plain HTTP on 443, as the honeypot does, say so
+with `IPS_EXTRA_PORTS=443:80`; the VPS deploy script does.
+
+
+## Running it
+
+Install once, then it runs from anywhere:
+
+```powershell
+cd IPS
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev,dashboard]"
+```
+
+or `..\scripts\setup-venvs.ps1` for this and the other two projects together.
+
+| | |
+|---|---|
+| `ips-sniffer` | live capture (usually needs Administrator/root — see below) |
+| `ips-simulate --rate 8` | synthetic traffic, no privileges |
+| `ips-unblock --list` | firewall rules this IPS installed |
+| `python -m dashboard.app` | the per-sensor dashboard |
+
+Why the install step matters: the modules import each other as top-level
+packages, which only resolves when the repository root is on `sys.path`. That
+made exactly one invocation work --
+`cd IPS && python -m Handling.sniffer` -- while
+`python Handling\sniffer.py` and any absolute path failed with
+`ModuleNotFoundError: No module named 'Configurations'`, because running a
+script puts the *script's* directory on the path, not the root. The obvious
+thing to type was the broken one. `pip install -e .` fixes every form, and
+the entry points above need no path at all.
+
+## Live packet capture
+
+Needs [Npcap](https://npcap.com) on Windows (libpcap elsewhere) **and
+Administrator/root** — raw capture is privileged. Everything else in this
+repository, including the test suite and the dashboard, runs unprivileged
+against logs and synthetic traffic.
+
+### Read this before the first live run
+
+In `block` mode a detection installs a real firewall rule: `netsh advfirewall`
+on Windows; elsewhere the address joins an `ipset` behind one DROP rule, inserted first so it lands ahead of ufw's ACCEPT rules. **The Windows rule
+persists across reboots.** A false positive on your own default gateway or
+DNS resolver will cut the machine's connectivity, and it will stay cut.
+
+So start in alert mode, on one interface, with the addresses you cannot
+afford to lose allowlisted:
+
+```powershell
+$env:IPS_MODE = "alert"                      # detect and log, install nothing
+$env:IPS_ALLOWED_IPS = "192.168.1.1,8.8.8.8" # gateway, resolver -- never blocked
+$env:IPS_INTERFACE = "Ethernet"              # see below
+python -m Handling.sniffer
+```
+
+`IPS_MODE` accepts `alert` or `block` and refuses anything else rather than
+guessing. Both it and `IPS_ALLOWED_IPS` used to be editable only in
+`Configurations/config.py`, which meant the safe way to start was also the
+inconvenient way.
+
+Watch what it *would* have blocked for a while. Only then switch
+`IPS_MODE=block`.
+
+### Blocking on Linux (the honeypot VPS)
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `IPS_ALLOWED_IPS` | loopback | Addresses or CIDR networks never blocked (`203.0.113.7,198.51.100.0/24`). A malformed entry refuses to start. |
+| `IPS_FIREWALL` | `ipset` | `iptables`: one DROP rule per address (`ip6tables` for IPv6), permanent until `tools/unblock.py`. `ipset`: addresses go into the `ips-block` / `ips-block6` sets behind one DROP rule each, expire after `IPS_BLOCK_TIMEOUT` seconds (86400) and are capped at `IPS_BLOCK_MAX` (65536). Needs the `ipset` package. `nftables`: ipsd only, see "How ipsd blocks"; the Python sensor refuses to block with it. |
+| `IPS_CONNTRACK_CHECK` | `auto` | Before blocking, ask conntrack whether the source completed a TCP handshake with this host. `auto` checks when `conntrack` is installed, `on` refuses to block without it, `off` skips it. ipsd treats `auto` as `on`. |
+| `IPS_DECODE_PAYLOADS` | `1` | Also match the payload percent-decoded once, as the SIEM does. `0` matches raw bytes only. |
+
+Only a TCP segment from a completed handshake (ACK set, SYN clear) can lead
+to a block; a match on a bare SYN or on UDP is logged and sent to the SIEM
+but never blocked, because its source address proves nothing. With the
+conntrack check on top, a spoofed source cannot get an address blocked.
+
+On the VPS put your admin IP in `IPS_ALLOWED_IPS`. With ipsd: `apt install
+conntrack nftables` and `IPS_FIREWALL=nftables`. With the Python sensor: `apt
+install conntrack ipset` and the default `IPS_FIREWALL=ipset`. Block mode
+refuses the uncapped iptables backend on a live interface.
+
+### Finding the interface name
+
+`IPS_INTERFACE` defaults to `lo`, which is not a Windows interface name:
+
+```powershell
+python -c "from scapy.all import conf; conf.ifaces.show()"
+```
+
+### Undoing blocks
+
+```powershell
+python tools/unblock.py --list             # what this IPS has blocked
+python tools/unblock.py 198.51.100.4       # remove one
+python tools/unblock.py --all              # remove every rule it installed
+python tools/unblock.py --all --dry-run    # print the commands only
+```
+
+This tool knows ipset, iptables and netsh. Blocks that ipsd made in its
+nftables table are shown by `ipsd list` and removed by `ipsd unblock`.
+
+Rules are read back from the firewall itself, not from process memory, since
+they outlive the process that installed them — which is the reason this
+exists. Removing a rule that is already gone counts as success, so cleanup
+never requires knowing what is still blocked.
 
 ## Live Demo — Traffic Simulator
 
@@ -119,8 +451,9 @@ runs, `--log-file` to override the log path.
 
 A SOC-style dashboard over `ips_events.log`: live event feed (server-sent
 events), events-over-time and attack-mix charts, top attacking sources,
-blocked IPs, and an **injection panel** for feeding synthetic requests to the
-IPS live (see below). Works with the real sniffer or the simulator.
+blocked IPs. Read-only: every route is a GET, and nothing in it mutates
+rules, mode, firewall state or the event log. Works with the real sniffer or
+the simulator.
 
 ```
 pip install -r REQUIREMENTS.txt
@@ -132,19 +465,28 @@ python tools/traffic_simulator.py --rate 5   # optional: background traffic (or 
 browser automatically (disable with `IPS_DASHBOARD_OPEN_BROWSER=0`). The
 dashboard binds to localhost only.
 
-### Injecting synthetic traffic
+### Generating traffic
 
-The dashboard's **Inject Synthetic Traffic** panel lets you type or pick a
-request payload, choose a port, and submit it to the IPS in real time. Each
-injection is run through the *real* `PatternMatcher` (and threshold logic), so
-a detection on the panel is a genuine detection — the result is echoed back
-and the event lands in the live feed over SSE. Quick-attack presets are
-derived from the loaded signatures, so every attack preset is guaranteed to
-trip a real rule.
+Use the simulator, which runs through the same matcher and threshold logic as
+the sniffer:
 
-Injection is *input* to the detection pipeline, never *control*: it cannot
-change a rule, the mode, or a firewall entry, and it never invokes the real
-firewall (a threshold breach is logged as a simulated block). Turn it off for
-a pure-monitoring view with `IPS_DASHBOARD_ALLOW_INJECT=0`.
+```
+python tools/traffic_simulator.py --rate 5 --attack-ratio 0.3
+```
 
-See `learning.md` for the full design rationale.
+The dashboard used to carry an **Inject Synthetic Traffic** panel backed by
+`POST /api/inject`. It has been removed, and the reason is worth keeping: it
+took a caller-chosen source address and appended `[ALERT]` and `[BLOCK]`
+lines to `ips_events.log` -- the file this project calls its source of
+forensic truth -- unauthenticated and enabled by default. The SIEM then
+stored those lines as events reading `action=Denied`,
+`disposition=Blocked`, `confidence=High`, with a `firewall_rule` naming a
+DROP that was never installed. The only marker was the word "(injected)" in
+a free-text message, and nothing downstream filtered on it, so *"how many of
+my detections were actually enforced?"* -- the question the alert/block
+distinction exists to answer -- could not be answered.
+
+It also broke this project's own rule that the dashboard is read-only. The
+simulator does the same job without writing fiction into the forensic log.
+
+See `learning.md` for the original design rationale.

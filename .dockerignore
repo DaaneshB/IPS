@@ -1,0 +1,7 @@
+# Allowlist: the ipsd image needs the crate and the rules, nothing else.
+# Without this the context would carry ipsd/target (gigabytes) and eval-out.
+*
+!ipsd/Cargo.toml
+!ipsd/Cargo.lock
+!ipsd/src/
+!Configurations/rules.json

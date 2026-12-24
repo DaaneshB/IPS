@@ -1,172 +1,1312 @@
 [
     {
         "name": "SQL Injection (Union Based)",
-        "pattern": "UNION",
-        "ports": [80, 8080, 443, 3306, 5432]
+        "pattern": "union select",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [1]",
+        "pattern": "union all select",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [2]",
+        "pattern": "union%20select",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection (Boolean Blind)",
         "pattern": "' OR '1'='1",
-        "ports": [80, 8080, 443, 3306, 5432]
-    },
-    {
-        "name": "SQL Injection (Time-Based)",
-        "pattern": "WAITFOR DELAY",
-        "ports": [80, 8080, 443, 3306, 5432]
-    },
-    {
-        "name": "SQL Injection (Stacked Queries)",
-        "pattern": "; DROP TABLE",
-        "ports": [80, 8080, 443, 3306, 5432]
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "SQL Injection (Comment-Based)",
         "pattern": "' OR 1=1--",
-        "ports": [80, 8080, 443, 3306, 5432]
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [5]",
+        "pattern": " or 1=1",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [6]",
+        "pattern": "'--",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "alert",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection (Time-Based)",
+        "pattern": "WAITFOR DELAY",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection (Stacked Queries)",
+        "pattern": "; DROP TABLE",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [9]",
+        "pattern": "or sleep(",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [10]",
+        "pattern": "and sleep(",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [11]",
+        "pattern": ";sleep(",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [12]",
+        "pattern": "||sleep(",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
+    },
+    {
+        "name": "SQL Injection Attempt [13]",
+        "pattern": "benchmark(",
+        "ports": [
+            80,
+            3306,
+            5432,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0001-4c00-9a01-soc0000000001"
     },
     {
         "name": "Cross-Site Scripting (XSS)",
-        "pattern": "<script>",
-        "ports": [80, 8080, 443]
+        "pattern": "<script",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "JavaScript Event Handler Injection",
         "pattern": "javascript:",
-        "ports": [80, 8080, 443]
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "SVG/XML Injection (XSS)",
         "pattern": "<svg onload=",
-        "ports": [80, 8080, 443]
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
         "name": "HTML5 Event Handler Injection",
         "pattern": "onerror=alert",
-        "ports": [80, 8080, 443]
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
     },
     {
-        "name": "Directory Traversal (Linux)",
-        "pattern": "/etc/shadow",
-        "ports": [80, 8080, 443, 21]
+        "name": "Cross-Site Scripting Attempt [4]",
+        "pattern": "onerror=",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
+    },
+    {
+        "name": "Cross-Site Scripting Attempt [5]",
+        "pattern": "onload=",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
+    },
+    {
+        "name": "Cross-Site Scripting Attempt [6]",
+        "pattern": "<img src=x",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
+    },
+    {
+        "name": "Cross-Site Scripting Attempt [7]",
+        "pattern": "document.cookie",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0002-4c00-9a01-soc0000000002"
+    },
+    {
+        "name": "Path Traversal Dot-Dot",
+        "pattern": "../../",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
+    },
+    {
+        "name": "Path Traversal Attempt [1]",
+        "pattern": "..\\..\\",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
+    },
+    {
+        "name": "Path Traversal Attempt [2]",
+        "pattern": "../..\\",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
+    },
+    {
+        "name": "Path Traversal Attempt [3]",
+        "pattern": "..%2f..%2f",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
+    },
+    {
+        "name": "Path Traversal Attempt [4]",
+        "pattern": "%2e%2e%2f%2e%2e%2f",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
+    },
+    {
+        "name": "Path Traversal Attempt [5]",
+        "pattern": "..%252f",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Directory Traversal (Windows)",
         "pattern": "\\windows\\system32",
-        "ports": [80, 8080, 443, 21]
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
-        "name": "Path Traversal Dot-Dot",
-        "pattern": "../",
-        "ports": [80, 8080, 443, 21]
+        "name": "Path Traversal (Absolute Path)",
+        "pattern": "/proc/self/environ",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
+    },
+    {
+        "name": "Path Traversal Attempt [8]",
+        "pattern": "/proc/self/cmdline",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0003-4c00-9a01-soc0000000003"
     },
     {
         "name": "Password File Access (Linux)",
         "pattern": "/etc/passwd",
-        "ports": [80, 8080, 443, 21, 22]
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
-        "name": "Automated SQL Scanner (sqlmap)",
-        "pattern": "User-Agent: sqlmap",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "Nikto Web Scanner",
-        "pattern": "User-Agent: Nikto",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "Nmap Service Scan",
-        "pattern": "Nmap NSE",
-        "ports": [80, 8080, 443, 22]
-    },
-    {
-        "name": "Burp Suite Scanner",
-        "pattern": "User-Agent: Mozilla/5.0 (compatible; burp",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "PHP Reverse Shell",
-        "pattern": "c99.php",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "PHP Web Shell Upload",
-        "pattern": "<?php system",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "Remote Code Execution (Log4j)",
-        "pattern": "${jndi:",
-        "ports": [80, 8080, 8443]
-    },
-    {
-        "name": "RCE (Bash Injection)",
-        "pattern": "$(whoami)",
-        "ports": [80, 8080, 443, 22]
-    },
-    {
-        "name": "Command Injection (Linux)",
-        "pattern": "; rm -rf /",
-        "ports": [80, 8080, 443, 22]
-    },
-    {
-        "name": "Command Injection (Windows)",
-        "pattern": "cmd.exe /c",
-        "ports": [80, 8080, 443]
-    },
-    {
-        "name": "Command Injection (Backtick)",
-        "pattern": "`id`",
-        "ports": [80, 8080, 443, 22]
-    },
-    {
-        "name": "Perl Command Injection",
-        "pattern": "system(",
-        "ports": [80, 8080, 443]
+        "name": "Directory Traversal (Linux)",
+        "pattern": "/etc/shadow",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Private Key Theft (RSA)",
         "pattern": "-----BEGIN RSA PRIVATE KEY-----",
-        "ports": [80, 8080, 21, 22, 25]
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Private Key Theft (OpenSSH)",
         "pattern": "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "ports": [22, 21]
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "AWS Credentials Exposure",
-        "pattern": "AKIA",
-        "ports": [80, 8080, 443]
+        "pattern": "aws_access_key_id",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
+    },
+    {
+        "name": "Credential or Secret Exposure [5]",
+        "pattern": "aws_secret_access_key",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
+    },
+    {
+        "name": "Credential or Secret Exposure [6]",
+        "pattern": ".aws/credentials",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
+    },
+    {
+        "name": "Credential or Secret Exposure [7]",
+        "pattern": ".ssh/id_rsa",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
         "name": "Database Connection String Leak",
-        "pattern": "password=",
-        "ports": [80, 8080, 443]
+        "pattern": "jdbc:",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
-        "name": "FTP Bounce Attack",
-        "pattern": "PORT 127,0,0,1",
-        "ports": [21]
+        "name": "Credential or Secret Exposure [9]",
+        "pattern": "mongodb://",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
     },
     {
-        "name": "SSH Brute Force Indicator",
-        "pattern": "SSH-2.0-libssh",
-        "ports": [22]
+        "name": "Credential or Secret Exposure [10]",
+        "pattern": "postgres://",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
+    },
+    {
+        "name": "Credential or Secret Exposure [11]",
+        "pattern": "Data Source=",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
+    },
+    {
+        "name": "Credential or Secret Exposure [12]",
+        "pattern": ";password=",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
+    },
+    {
+        "name": "Credential or Secret Exposure [13]",
+        "pattern": "&password=root",
+        "ports": [
+            21,
+            25,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0004-4c00-9a01-soc0000000004"
+    },
+    {
+        "name": "RCE (Bash Injection)",
+        "pattern": "$(whoami)",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "Command Injection (Linux)",
+        "pattern": "; rm -rf /",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "Command Injection (Windows)",
+        "pattern": "cmd.exe /c",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "Command Injection (Backtick)",
+        "pattern": "`id`",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "Perl Command Injection",
+        "pattern": ";system(",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [5]",
+        "pattern": "|system(",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [6]",
+        "pattern": "=system(",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [7]",
+        "pattern": "`system(",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [8]",
+        "pattern": ";cat ",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [9]",
+        "pattern": "&&whoami",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [10]",
+        "pattern": "|id",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "alert",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [11]",
+        "pattern": ";id",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "alert",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [12]",
+        "pattern": "$(id)",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [13]",
+        "pattern": "/bin/sh -c",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "OS Command Injection Attempt [14]",
+        "pattern": "powershell -enc",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0005-4c00-9a01-soc0000000005"
+    },
+    {
+        "name": "PHP Reverse Shell",
+        "pattern": "c99.php",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
+    },
+    {
+        "name": "PHP Web Shell Upload",
+        "pattern": "<?php system",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
+    },
+    {
+        "name": "Web Shell Upload or Invocation [2]",
+        "pattern": "r57.php",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
+    },
+    {
+        "name": "Web Shell Upload or Invocation [3]",
+        "pattern": "eval($_POST",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
+    },
+    {
+        "name": "Web Shell Upload or Invocation [4]",
+        "pattern": "eval($_GET",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
+    },
+    {
+        "name": "Web Shell Upload or Invocation [5]",
+        "pattern": "shell.jsp",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
+    },
+    {
+        "name": "Web Shell Upload or Invocation [6]",
+        "pattern": "cmd.aspx",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0006-4c00-9a01-soc0000000006"
+    },
+    {
+        "name": "Remote Code Execution (Log4j)",
+        "pattern": "${jndi:",
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
+    },
+    {
+        "name": "Public Application Exploitation [1]",
+        "pattern": "jndi:ldap://",
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
+    },
+    {
+        "name": "Public Application Exploitation [2]",
+        "pattern": "jndi:rmi://",
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
+    },
+    {
+        "name": "Public Application Exploitation [3]",
+        "pattern": "jndi:dns://",
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
+    },
+    {
+        "name": "Public Application Exploitation [4]",
+        "pattern": "${lower:j",
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "XML External Entity (XXE)",
         "pattern": "<!ENTITY",
-        "ports": [80, 8080, 443]
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
-        "name": "Path Traversal (Absolute Path)",
-        "pattern": "/dev/",
-        "ports": [80, 8080, 443, 21]
+        "name": "Public Application Exploitation [6]",
+        "pattern": "SYSTEM \"file://",
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
     },
     {
         "name": "LDAP Injection",
         "pattern": "*)(uid=*",
-        "ports": [389, 636, 80, 8080]
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
+    },
+    {
+        "name": "Public Application Exploitation [8]",
+        "pattern": "*)(objectClass=*",
+        "ports": [
+            80,
+            389,
+            8080
+        ],
+        "action": "block",
+        "severity": "critical",
+        "rule_id": "5f1a2b30-0007-4c00-9a01-soc0000000007"
+    },
+    {
+        "name": "Local or Remote File Inclusion [0]",
+        "pattern": "php://filter",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
+    },
+    {
+        "name": "Local or Remote File Inclusion [1]",
+        "pattern": "php://input",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
+    },
+    {
+        "name": "Local or Remote File Inclusion [2]",
+        "pattern": "file://",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
+    },
+    {
+        "name": "Local or Remote File Inclusion [3]",
+        "pattern": "data://text/plain",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
+    },
+    {
+        "name": "Local or Remote File Inclusion [4]",
+        "pattern": "expect://",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0008-4c00-9a01-soc0000000008"
+    },
+    {
+        "name": "SSH Brute Force Indicator",
+        "pattern": "SSH-2.0-libssh",
+        "ports": [
+            21,
+            22,
+            80
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
+    },
+    {
+        "name": "Brute Force Indicator [1]",
+        "pattern": "(Hydra)",
+        "ports": [
+            21,
+            80
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
+    },
+    {
+        "name": "Brute Force Indicator [2]",
+        "pattern": "THC-Hydra",
+        "ports": [
+            21,
+            80
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
+    },
+    {
+        "name": "Brute Force Indicator [3]",
+        "pattern": "medusa/",
+        "ports": [
+            21,
+            80
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
+    },
+    {
+        "name": "Brute Force Indicator [4]",
+        "pattern": "patator",
+        "ports": [
+            21,
+            80
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0009-4c00-9a01-soc0000000009"
+    },
+    {
+        "name": "Nmap Service Scan",
+        "pattern": "Nmap NSE",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0010-4c00-9a01-soc0000000010"
+    },
+    {
+        "name": "Network Service Discovery [1]",
+        "pattern": "Nmap Scripting Engine",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0010-4c00-9a01-soc0000000010"
+    },
+    {
+        "name": "FTP Bounce Attack",
+        "pattern": "PORT 127,0,0,1",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0010-4c00-9a01-soc0000000010"
+    },
+    {
+        "name": "Network Service Discovery [3]",
+        "pattern": "masscan/1.",
+        "ports": [
+            21,
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0010-4c00-9a01-soc0000000010"
+    },
+    {
+        "name": "Automated SQL Scanner (sqlmap)",
+        "pattern": "User-Agent: sqlmap",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
+    },
+    {
+        "name": "Nikto Web Scanner",
+        "pattern": "User-Agent: Nikto",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
+    },
+    {
+        "name": "Burp Suite Scanner",
+        "pattern": "User-Agent: Mozilla/5.0 (compatible; burp",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
+    },
+    {
+        "name": "Automated Scanner Payload Signature [3]",
+        "pattern": "sqlmap/",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
+    },
+    {
+        "name": "Automated Scanner Payload Signature [4]",
+        "pattern": "Nikto/",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
+    },
+    {
+        "name": "Automated Scanner Payload Signature [5]",
+        "pattern": "nuclei/",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "block",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0011-4c00-9a01-soc0000000011"
+    },
+    {
+        "name": "Telnet IoT Default Credential [0]",
+        "pattern": "xc3511",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [1]",
+        "pattern": "vizxv",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [2]",
+        "pattern": "7ujMko0admin",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [3]",
+        "pattern": "7ujMko0vizxv",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [4]",
+        "pattern": "Zte521",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [5]",
+        "pattern": "hi3518",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet IoT Default Credential [6]",
+        "pattern": "jvbzd",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "medium",
+        "rule_id": "5f1a2b30-0015-4c00-9a01-soc0000000015"
+    },
+    {
+        "name": "Telnet Botnet Shell Command [0]",
+        "pattern": "/bin/busybox",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0016-4c00-9a01-soc0000000016"
+    },
+    {
+        "name": "Telnet Botnet Shell Command [1]",
+        "pattern": "busybox wget",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0016-4c00-9a01-soc0000000016"
+    },
+    {
+        "name": "Telnet Botnet Shell Command [2]",
+        "pattern": "busybox tftp",
+        "ports": [
+            23,
+            2323
+        ],
+        "action": "alert",
+        "severity": "high",
+        "rule_id": "5f1a2b30-0016-4c00-9a01-soc0000000016"
+    },
+    {
+        "name": "RDP Scanner Cookie [0]",
+        "pattern": "mstshash=nmap",
+        "ports": [
+            3389
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0017-4c00-9a01-soc0000000017"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [0]",
+        "pattern": "gobuster/3.",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [1]",
+        "pattern": "Fuzz Faster U Fool",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [2]",
+        "pattern": "zgrab/0.",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [3]",
+        "pattern": "CensysInspect/1.",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
+    },
+    {
+        "name": "Internet Scanner User-Agent Keyword [4]",
+        "pattern": "l9explore/1.",
+        "ports": [
+            80,
+            8080
+        ],
+        "action": "alert",
+        "severity": "low",
+        "rule_id": "5f1a2b30-0018-4c00-9a01-soc0000000018"
     }
 ]
