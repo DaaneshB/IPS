@@ -652,8 +652,10 @@ mod tests {
     }
 
     /// Answers by program name; a program not listed is not installed.
+    #[cfg(not(windows))]
     struct Fake(Vec<(&'static str, i32, &'static str)>);
 
+    #[cfg(not(windows))]
     impl Runner for Fake {
         fn feed(&self, cmd: &[String], _: &str, _: Duration) -> io::Result<Output> {
             let hit = self.0.iter().find(|(tool, _, _)| *tool == cmd[0]);
