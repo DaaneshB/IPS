@@ -22,7 +22,8 @@
         are identical to Python's and adds its throughput row.
 
 Event format, one JSON object per line, one line per packet the sensor
-inspected (a packet with a payload):
+inspected (a packet with a payload). `ipsd` following connections adds one for
+a connection that ends with a finding:
     {"src_ip": str, "src_port": int, "dst_port": int, "blockable": bool,
      "rules": [rule name, ...]}        # empty list: inspected, nothing matched
 
@@ -72,11 +73,16 @@ def find_ipsd() -> Path | None:
     return built if built.is_file() else None
 
 
-def run_ipsd(pcap: Path, binary: Path | None = None) -> tuple[list[dict], dict]:
+def run_ipsd(pcap: Path, binary: Path | None = None,
+             follow: bool = False) -> tuple[list[dict], dict]:
     """`ipsd replay` on one pcap: the same events and timing keys as
     `run_python`. Runs with the sandboxed environment (alert mode, no SIEM,
     a temporary log), which `ipsd replay` reads the way the Python sensor
-    does -- and replay never blocks in any mode."""
+    does -- and replay never blocks in any mode.
+
+    `follow` is how `ipsd run` works: it follows connections and finds what
+    is split over packets. Without it every packet stands alone, which is what
+    the Python sensor does and what parity is measured on."""
     binary = binary or find_ipsd()
     if binary is None:
         raise FileNotFoundError("ipsd is not built: cargo build --release in IPS/ipsd, "
@@ -85,7 +91,8 @@ def run_ipsd(pcap: Path, binary: Path | None = None) -> tuple[list[dict], dict]:
         out = Path(tmp) / "events.jsonl"
         proc = subprocess.run(
             [str(binary), "replay", "--pcap", str(pcap), "--events", str(out),
-             "--rules", str(IPS_ROOT / "Configurations" / "rules.json")],
+             "--rules", str(IPS_ROOT / "Configurations" / "rules.json"),
+             *([] if follow else ["--no-reassembly"])],
             capture_output=True, text=True, cwd=IPS_ROOT, env=os.environ.copy(),
         )
         if proc.returncode != 0:
@@ -338,7 +345,7 @@ def render_baseline(manifest: dict, results: dict, detect_t: dict, pipe_t: dict,
         "percent-encoded": "caught: payloads are decoded once",
         "upper-case": "caught: matching is case-folded",
         "double-encoded": "mostly missed, by design: decoded once, never recursively; caught only where a keyword has nothing to encode",
-        "split-segments": "mostly missed: no TCP reassembly (plan Phase 11); caught only where a second keyword sits whole in one segment",
+        "split-segments": "mostly missed by the Python sensor, which looks at one packet at a time; `ipsd` follows the connection, see below",
     }
     for name, v in results["evasion"]["variants"].items():
         rate = v["flagged"] / v["items"] if v["items"] else 0.0
@@ -421,11 +428,32 @@ def render_rust(rust: dict | None, detect_t: dict) -> list[str]:
              f"{t['match_seconds']:.4f} | {t['payloads'] / t['match_seconds']:,.0f} payloads/s | "
              f"{(detect_t['match_seconds'] / t['match_seconds']):,.1f}x |")
     L.append("")
+    L += render_followed(rust["followed"], t)
     L.append("Not like for like in the Rust sensor's favour: its first row includes "
              "parsing each frame from raw bytes, where Python's is handed packets scapy "
              "already dissected while reading the file. Neither includes reading the "
              "pcap or capture.")
     L.append("")
+    return L
+
+
+def render_followed(followed: dict, alone: dict) -> list[str]:
+    """What `ipsd run` finds, following connections, beside one packet at a time."""
+    L = ["The comparison above is with `--no-reassembly`. `ipsd run` follows connections "
+         "as well, and what that changes is:", "",
+         "| Corpus | One packet at a time | Following connections |", "|---|---|---|"]
+    changed = [(name, before, after) for name, (before, after) in followed["counts"].items()
+               if before != after]
+    L += [f"| {name} | {a[0]} / {a[1]} | {b[0]} / {b[1]} |" for name, a, b in changed]
+    if not changed:
+        L.append("| (no change) | | |")
+    t = followed["timing"]
+    benign = [name for name, _, _ in changed if "benign" in name]
+    L += ["", "The counts of every corpus not in this table are the same"
+          f"{'' if benign else ', the benign ones included'}. "
+          f"The detection path takes {t['seconds'] / t['payloads'] * 1e6:.1f} microseconds a "
+          f"payload instead of {alone['seconds'] / alone['payloads'] * 1e6:.1f}, opening "
+          "each connection included.", ""]
     return L
 
 
@@ -496,6 +524,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--pcap", type=Path, required=True)
     r.add_argument("--events", type=Path)
     r.add_argument("--engine", choices=("python", "ipsd"), default="python")
+    r.add_argument("--follow", action="store_true",
+                   help="ipsd only: follow connections, as `ipsd run` does")
 
     s = sub.add_parser("score", help="score events against labelled items")
     s.add_argument("--items", type=Path, required=True)
@@ -534,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "run":
             if args.engine == "ipsd":
-                events, timing = run_ipsd(args.pcap)
+                events, timing = run_ipsd(args.pcap, follow=args.follow)
             else:
                 events, timing = run_python(_read_packets(args.pcap))
             out = args.events or args.pcap.with_suffix(".events.jsonl")
@@ -561,14 +591,23 @@ def main(argv: list[str] | None = None) -> int:
         pipeline = run_pipeline(all_packets)
         rust = None
         if find_ipsd() is not None:
-            rust = {"timing": {"packets": 0, "payloads": 0, "seconds": 0.0, "match_seconds": 0.0},
-                    "differences": []}
+            zero = {"packets": 0, "payloads": 0, "seconds": 0.0, "match_seconds": 0.0}
+            rust = {"timing": dict(zero), "differences": [],
+                    "followed": {"timing": dict(zero), "counts": {}}}
+            together = {}
             for name in manifest["corpora"]:
                 events, timing = run_ipsd(args.out / f"{name}.pcap")
                 for k in rust["timing"]:
                     rust["timing"][k] += timing[k]
                 rust["differences"] += compare_events(
                     name, read_events(args.out / f"{name}.events.jsonl"), events)
+                events, timing = run_ipsd(args.out / f"{name}.pcap", follow=True)
+                for k in zero:
+                    rust["followed"]["timing"][k] += timing[k]
+                together[name] = score(
+                    eval_corpus.read_items(args.out / f"{name}.items.jsonl"), events)
+            before, after = headline(results), headline(together)
+            rust["followed"]["counts"] = {n: [before[n], after[n]] for n in before}
         previous = json.loads(RESULTS.read_text(encoding="utf-8")) if RESULTS.exists() else None
         doc = render_baseline(manifest, results, detect, pipeline, _host(), previous, rust)
         if args.label:

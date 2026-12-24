@@ -1,8 +1,9 @@
 //! The response side: block requests go on a queue to one thread, so a slow
 //! firewall never stalls inspection. For every request that thread
 //!
-//! * asks conntrack about the very connection that matched (Linux) -- an ACK
-//!   flag is evidence, a tracked connection past the handshake is proof;
+//! * makes sure that the source is real: ipsd saw it complete the handshake
+//!   (`flows.rs`), or conntrack knows the very connection that matched
+//!   (Linux). An ACK flag alone is evidence, not proof;
 //! * hands it to the firewall: nftables takes a whole batch in one
 //!   transaction (`nft.rs`), the older backends one address at a time;
 //! * logs what the firewall answered. `BLOCK` means the kernel took it.
@@ -61,6 +62,8 @@ pub struct Request {
     /// With the two ports: the connection conntrack must know.
     pub dst: String,
     pub src_port: u16,
+    /// The source answered this host's SYN-ACK (`flows::Handshakes`).
+    pub proven: bool,
     pub asked: Instant,
 }
 
@@ -322,7 +325,7 @@ impl Core {
     }
 
     fn confirm(&self, r: &Request) -> Proof {
-        if !self.asks_conntrack() {
+        if r.proven || !self.asks_conntrack() {
             return Proof::Confirmed;
         }
         let cmd = firewall::conntrack_command(&r.ip, r.src_port, &r.dst, r.port);
@@ -621,7 +624,7 @@ impl Blocker {
         if self.core.is_blocked(&r.ip) {
             return;
         }
-        if self.core.is_refused_flow(&r.flow()) {
+        if !r.proven && self.core.is_refused_flow(&r.flow()) {
             // Another connection of the same source may still be real.
             self.core.owe(&r.ip, Duration::ZERO);
             return;
@@ -744,6 +747,7 @@ pub mod tests {
             response_time: 0.001,
             dst: "192.0.2.1".into(),
             src_port: 40000,
+            proven: false,
             asked: Instant::now(),
         }
     }
@@ -752,7 +756,11 @@ pub mod tests {
     fn conntrack_is_asked_about_the_matching_flow() {
         let fake = Arc::new(Fake {
             calls: Mutex::new(vec![]),
-            answers: vec![("conntrack", 0, "")],
+            answers: vec![
+                ("conntrack", 0, ""),
+                ("iptables -C", 1, ""),
+                ("iptables -I", 0, ""),
+            ],
         });
         let c = Core::new(
             Backend::Iptables,
@@ -772,6 +780,21 @@ pub mod tests {
         assert!(c.is_refused_flow(&("192.0.2.9".into(), 40000, 80)));
         assert!(!c.is_refused_flow(&("192.0.2.9".into(), 40001, 80)));
         assert!(c.take_owed("192.0.2.9") && !c.take_owed("192.0.2.9"));
+        // Nor is it about a source whose handshake ipsd saw.
+        let seen = Request {
+            proven: true,
+            ..req("192.0.2.9")
+        };
+        let b = Blocker::start(c);
+        b.block(req("192.0.2.9")); // refused a moment ago: not asked again
+        b.block(seen);
+        b.flush(Duration::from_secs(2));
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("conntrack")).count(),
+            1
+        );
+        assert!(b.core.is_blocked("192.0.2.9"));
     }
 
     #[test]

@@ -7,16 +7,16 @@
 pub enum Decision {
     /// Logged and sent to the SIEM, never blocked, never counted.
     Allowlisted,
-    /// Alert mode, an unproven source, or only alert-only rules.
+    /// Alert mode, a packet that is not TCP with ACK, or only alert-only rules.
     AlertOnly,
     /// One tick of the threshold for this source; blocked when it is reached.
     Count,
 }
 
-pub fn decide(block_mode: bool, allowlisted: bool, proven: bool, may_block: bool) -> Decision {
+pub fn decide(block_mode: bool, allowlisted: bool, countable: bool, may_block: bool) -> Decision {
     if allowlisted {
         Decision::Allowlisted
-    } else if block_mode && proven && may_block {
+    } else if block_mode && countable && may_block {
         Decision::Count
     } else {
         Decision::AlertOnly

@@ -87,7 +87,7 @@ impl Health {
         format!(
             "Health: {state}; mode {} on {}; rules {} ({}); captured {}, inspected {}, empty {}, \
              other {}, waiting {}; not inspected: kernel {}, queue {}, panics {}, fragments {}, \
-             unparsed {}; alerts written {}, folded {} into {} lines, untold {}; log lines lost {}; SIEM dropped {}; \
+             unparsed {}; connections {}, evicted {}, encrypted {}, gaps {}, tables lost {}; alerts written {}, folded {} into {} lines, untold {}; log lines lost {}; SIEM dropped {}; \
              blocked {}, refused {}, failed {}; up {}s",
             self.mode,
             self.interface,
@@ -103,6 +103,11 @@ impl Health {
             p.panics,
             p.fragments,
             p.unparsed,
+            p.flows,
+            p.flows_evicted,
+            p.flows_encrypted,
+            p.flow_gaps,
+            p.flow_resets,
             self.alerts_written,
             self.alerts_folded,
             self.alert_repeat_lines,

@@ -11,10 +11,12 @@
 //! corpus), but a rule on such a port would see more traffic here.
 //!
 //! KNOWN LIMITATION: an IP fragment carries no transport header that can be
-//! trusted, so a fragmented packet is skipped (both sensors match one packet
-//! at a time and neither reassembles). Later fragments are counted.
+//! trusted, so a fragmented packet is skipped (neither sensor puts fragments
+//! back together). Later fragments are counted.
 
-use etherparse::{IpNumber, Ipv6ExtensionSlice, LaxNetSlice, LaxSlicedPacket, TcpSlice, UdpSlice};
+use etherparse::{
+    EtherType, IpNumber, Ipv6ExtensionSlice, LaxNetSlice, LaxSlicedPacket, TcpSlice, UdpSlice,
+};
 use std::net::IpAddr;
 
 use crate::normalize::decode_ignore;
@@ -26,8 +28,9 @@ pub struct Extracted {
     pub dst_ip: String,
     pub src_port: u16,
     pub dst_port: u16,
-    /// TCP with ACK set and SYN clear: the handshake completed, so an
-    /// off-path spoofer cannot have sent it. UDP is never blockable.
+    /// TCP with ACK set and SYN clear. Only that may count towards a block;
+    /// whether the source is real is a question of its own (`flows`,
+    /// `blocker`). UDP is never blockable.
     pub blockable: bool,
 }
 
@@ -71,6 +74,15 @@ pub enum Skip {
     Empty,
 }
 
+/// What following a connection needs from a TCP header with ACK set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tcp {
+    pub seq: u32,
+    pub ack: u32,
+    /// The second step of the handshake: a server's answer to a SYN.
+    pub syn_ack: bool,
+}
+
 /// One frame's fields, borrowed from the capture buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet<'a> {
@@ -79,6 +91,10 @@ pub struct Packet<'a> {
     pub src_port: u16,
     pub dst_port: u16,
     pub blockable: bool,
+    /// None for UDP and for TCP without ACK. Data in a SYN (TCP Fast Open)
+    /// is searched, but not joined with what follows.
+    pub tcp: Option<Tcp>,
+    /// Empty in a bare ACK, which can still complete a handshake.
     pub payload: &'a [u8],
 }
 
@@ -104,12 +120,27 @@ pub fn parse(frame: &[u8], link: Link) -> Result<Packet<'_>, Skip> {
         Link::Null => ip(frame.get(4..).ok_or(Skip::Unparsed)?)?,
         Link::LinuxSll => ip(frame.get(16..).ok_or(Skip::Unparsed)?)?,
     };
-    let (src, dst, body, first): (IpAddr, IpAddr, _, bool) = match sliced.net.as_ref() {
+    // etherparse goes by the version in the IP header, the kernel by the type
+    // in the frame's. It drops a frame where they differ, and so does this:
+    // the capture filter looks for forged answers by type.
+    let named = sliced.ether_payload().map(|e| e.ether_type);
+    match (&sliced.net, named) {
+        (Some(LaxNetSlice::Ipv4(_)), Some(t)) if t != EtherType::IPV4 => {
+            return Err(Skip::Unparsed)
+        }
+        (Some(LaxNetSlice::Ipv6(_)), Some(t)) if t != EtherType::IPV6 => {
+            return Err(Skip::Unparsed)
+        }
+        _ => {}
+    }
+    let (src, dst, body, first, plain): (IpAddr, IpAddr, _, bool, bool) = match sliced.net.as_ref()
+    {
         Some(LaxNetSlice::Ipv4(v)) => (
             v.header().source_addr().into(),
             v.header().destination_addr().into(),
             v.payload(),
             v.header().fragments_offset().value() == 0,
+            v.header().protocol() == IpNumber::TCP,
         ),
         Some(LaxNetSlice::Ipv6(v)) => (
             v.header().source_addr().into(),
@@ -121,6 +152,7 @@ pub fn parse(frame: &[u8], link: Link) -> Result<Packet<'_>, Skip> {
                 Ipv6ExtensionSlice::Fragment(f) => f.slice()[2] == 0 && f.slice()[3] & 0xf8 == 0,
                 _ => true,
             }),
+            v.header().next_header() == IpNumber::TCP,
         ),
         // ARP and the like.
         None if sliced.stop_err.is_none() => return Err(Skip::Other),
@@ -129,24 +161,30 @@ pub fn parse(frame: &[u8], link: Link) -> Result<Packet<'_>, Skip> {
     if !first {
         return Err(Skip::Fragment);
     }
-    let (src_port, dst_port, payload, blockable) = match body.ip_number {
+    let (src_port, dst_port, payload, tcp) = match body.ip_number {
         IpNumber::TCP => {
             let t = TcpSlice::from_slice(body.payload).map_err(|_| Skip::Unparsed)?;
             (
                 t.source_port(),
                 t.destination_port(),
                 t.payload(),
-                t.ack() && !t.syn(),
+                // The kernel answers a SYN without extension headers, and the
+                // capture filter looks for forged answers without them.
+                (t.ack() && (plain || !t.syn())).then(|| Tcp {
+                    seq: t.sequence_number(),
+                    ack: t.acknowledgment_number(),
+                    syn_ack: t.syn(),
+                }),
             )
         }
         IpNumber::UDP => {
             let u = UdpSlice::from_slice_lax(body.payload).map_err(|_| Skip::Unparsed)?;
-            (u.source_port(), u.destination_port(), u.payload(), false)
+            (u.source_port(), u.destination_port(), u.payload(), None)
         }
         _ if sliced.stop_err.is_some() => return Err(Skip::Unparsed),
         _ => return Err(Skip::Other),
     };
-    if payload.is_empty() {
+    if payload.is_empty() && tcp.is_none() {
         return Err(Skip::Empty);
     }
     Ok(Packet {
@@ -154,14 +192,16 @@ pub fn parse(frame: &[u8], link: Link) -> Result<Packet<'_>, Skip> {
         dst,
         src_port,
         dst_port,
-        blockable,
+        blockable: tcp.is_some_and(|t| !t.syn_ack),
+        tcp,
         payload,
     })
 }
 
 /// The owned form the queue carries (and the replay/parity tests use).
 pub fn extract(frame: &[u8], link: Link) -> Option<Extracted> {
-    parse(frame, link).ok().map(Extracted::from)
+    let p = parse(frame, link).ok()?;
+    (!p.payload.is_empty()).then(|| p.into())
 }
 
 impl From<Packet<'_>> for Extracted {
@@ -223,6 +263,24 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_names_the_wrong_ip_version_is_not_read() {
+        let mut v4 = tcp(true, true, b"");
+        assert!(parse(&v4, Link::Ethernet).is_ok());
+        v4[12..14].copy_from_slice(&[0x86, 0xdd]);
+        let mut v6 = Vec::new();
+        PacketBuilder::ethernet2([0; 6], [1; 6])
+            .ipv6([1; 16], [2; 16], 64)
+            .udp(5000, 80)
+            .write(&mut v6, b"x")
+            .unwrap();
+        assert!(parse(&v6, Link::Ethernet).is_ok());
+        v6[12..14].copy_from_slice(&[8, 0]);
+        for frame in [v4, v6] {
+            assert_eq!(parse(&frame, Link::Ethernet).err(), Some(Skip::Unparsed));
+        }
+    }
+
+    #[test]
     fn loopback_link_types() {
         let eth = tcp(true, false, b"GET /x");
         let ip = &eth[14..];
@@ -276,6 +334,7 @@ mod tests {
             src_port: a,
             dst_port: b,
             blockable: true,
+            tcp: None,
             payload: b"x",
         };
         let (c, s) = ([192, 0, 2, 9], [192, 0, 2, 1]);

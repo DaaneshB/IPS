@@ -10,7 +10,7 @@
 //! "../../etc/passwd" fires the traversal rule and swallows the credential
 //! rule -- the bug socd had and fixed the same way.
 
-use crate::normalize::{decode_ignore, fold, normalize_payload};
+use crate::normalize::{decode_ignore, fold, normalize_payload, unquoted};
 use crate::rules::Rule;
 use aho_corasick::{AhoCorasick, MatchKind};
 
@@ -22,6 +22,8 @@ pub struct Matcher {
     owner: Vec<usize>,
     automaton: AhoCorasick,
     pub decode: bool,
+    /// Bytes in the longest pattern.
+    pub longest: usize,
 }
 
 impl Matcher {
@@ -42,6 +44,7 @@ impl Matcher {
             .kind(Some(aho_corasick::AhoCorasickKind::DFA))
             .build(&patterns)?;
         Ok(Self {
+            longest: patterns.iter().map(|p| p.len()).max().unwrap_or(0),
             rules,
             owner,
             automaton,
@@ -98,6 +101,52 @@ impl Matcher {
             sc.text = text;
         }
         sc.found.sort_unstable();
+    }
+
+    /// The rules that match only because these bytes are side by side: an
+    /// occurrence reaches over one of the `cuts`. Each part has been searched
+    /// alone before, so what lies inside one is not news.
+    pub fn over_cuts(
+        &self,
+        bytes: &[u8],
+        cuts: &[usize],
+        port: u16,
+        sc: &mut Scratch,
+    ) -> Vec<usize> {
+        self.scan(bytes, port, sc);
+        if sc.found.is_empty() {
+            return Vec::new();
+        }
+        let mut apart = Vec::with_capacity(bytes.len() + cuts.len());
+        let mut at = 0;
+        for &cut in cuts {
+            apart.extend_from_slice(&bytes[at..cut]);
+            apart.push(0); // in no pattern
+            at = cut;
+        }
+        apart.extend_from_slice(&bytes[at..]);
+        // As sent and decoded are counted by themselves: `scan` searches the
+        // second only where it differs, which a cut can change.
+        let count = |b: &[u8]| {
+            let raw = decode_ignore(b);
+            let mut n = vec![[0u32; 2]; self.rules.len()];
+            self.occurrences(&raw, 0, &mut n);
+            if self.decode {
+                self.occurrences(&unquoted(&raw), 1, &mut n);
+            }
+            n
+        };
+        let (joined, apart) = (count(bytes), count(&apart));
+        let more = |i: usize| (0..2).any(|k| joined[i][k] > apart[i][k]);
+        (sc.found.iter().map(|&(_, _, i)| i))
+            .filter(|&i| more(i))
+            .collect()
+    }
+
+    fn occurrences(&self, text: &str, k: usize, n: &mut [[u32; 2]]) {
+        for m in self.automaton.find_overlapping_iter(&fold(text)) {
+            n[self.owner[m.pattern().as_usize()]][k] += 1;
+        }
     }
 
     /// First occurrence per rule only, so a payload that repeats a pattern

@@ -322,7 +322,7 @@ BLOCK_MAX = _env_int("IPS_BLOCK_MAX", 65536, minimum=1)
 
 # Before blocking on Linux, ask conntrack whether the source ever completed a
 # TCP handshake with this host. The packet-level ACK check in the sniffer is
-# evidence; a conntrack entry past SYN is proof a spoofer cannot forge.
+# weak evidence; a conntrack entry that was not reset is much stronger.
 #   auto  check when `conntrack` is installed; warn once and skip if not
 #   on    refuse to block when the check cannot run
 #   off   do not check

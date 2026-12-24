@@ -15,15 +15,19 @@ pub fn normalize_payload(text: &str) -> String {
     if text.is_empty() || (!text.contains('%') && !text.contains('+')) {
         return text.to_string();
     }
-    let plus = text.replace('+', " ");
-    // unquote(): percent escapes become bytes, decoded as UTF-8 with
-    // errors="replace". from_utf8_lossy replaces each maximal invalid
-    // subsequence with U+FFFD, as CPython's decoder does.
-    let decoded = percent_decode_str(&plus).decode_utf8_lossy().into_owned();
+    let decoded = unquoted(text);
     if decoded == text {
         return text.to_string();
     }
     format!("{text}\n{decoded}")
+}
+
+/// `urllib.parse.unquote_plus`: percent escapes become bytes, decoded as
+/// UTF-8 with errors="replace". from_utf8_lossy replaces each maximal invalid
+/// subsequence with U+FFFD, as CPython's decoder does.
+pub fn unquoted(text: &str) -> String {
+    let plus = text.replace('+', " ");
+    percent_decode_str(&plus).decode_utf8_lossy().into_owned()
 }
 
 /// Unicode full case folding: Python's `str.casefold()`.
