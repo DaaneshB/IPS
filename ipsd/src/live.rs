@@ -78,6 +78,22 @@ fn refuse_uncapped_iptables(interface: &str) -> String {
     )
 }
 
+/// Why block mode must not start on this interface. On loopback it always
+/// may: nothing there belongs to anyone else.
+fn unsafe_to_block(cfg: &Config, interface: &str) -> Option<String> {
+    if cfg.mode != "block" || is_loopback(interface) {
+        None
+    } else if !cfg.confirm_block {
+        Some(refuse_block_on_live(interface))
+    } else if !cfg.operator_allowlist {
+        Some(refuse_block_without_allowlist(interface))
+    } else if cfg.firewall == "iptables" && !cfg!(windows) {
+        Some(refuse_uncapped_iptables(interface))
+    } else {
+        None
+    }
+}
+
 /// `println!` panics when nobody reads stdout any more, and would take the
 /// shutdown, with its last counts, down with it.
 macro_rules! say {
@@ -230,20 +246,8 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         .unwrap_or_else(default_interface);
 
     // Checked before the banner, so a refusal is the only thing printed.
-    if cfg.mode == "block" && !is_loopback(&interface) && !cfg.confirm_block {
-        complain!("{}", refuse_block_on_live(&interface));
-        return Ok(ExitCode::from(2));
-    }
-    if cfg.mode == "block" && !is_loopback(&interface) && !cfg.operator_allowlist {
-        complain!("{}", refuse_block_without_allowlist(&interface));
-        return Ok(ExitCode::from(2));
-    }
-    if cfg.mode == "block"
-        && !cfg!(windows)
-        && cfg.firewall == "iptables"
-        && !is_loopback(&interface)
-    {
-        complain!("{}", refuse_uncapped_iptables(&interface));
+    if let Some(why) = unsafe_to_block(&cfg, &interface) {
+        complain!("{why}");
         return Ok(ExitCode::from(2));
     }
     let names = capture::interfaces();
@@ -542,4 +546,38 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_mode_on_a_real_interface_needs_everything_said() {
+        let ask = |interface: &str, set: &[(&str, &str)]| {
+            let env = |name: &str| {
+                let found = set.iter().find(|(n, _)| *n == name);
+                found.map(|(_, v)| v.to_string())
+            };
+            let rules = concat!(env!("CARGO_MANIFEST_DIR"), "/../Configurations/rules.json");
+            let cfg = Config::from_env(&env, rules.as_ref()).unwrap();
+            unsafe_to_block(&cfg, interface)
+        };
+        let block = ("IPS_MODE", "block");
+        let sure = ("IPS_CONFIRM_BLOCK", "1");
+        let mine = ("IPS_ALLOWED_IPS", "198.51.100.7");
+        let refused = |set: &[(&str, &str)], hint: &str| {
+            let why = ask("eth0", set).unwrap();
+            assert!(why.contains(hint), "{why}");
+            assert_eq!(ask("lo", set), None);
+        };
+        refused(&[block, mine], "IPS_CONFIRM_BLOCK=1");
+        refused(&[block, sure], "with an empty IPS_ALLOWED_IPS");
+        if !cfg!(windows) {
+            let uncapped = ("IPS_FIREWALL", "iptables");
+            refused(&[block, sure, mine, uncapped], "IPS_FIREWALL=nftables");
+        }
+        assert_eq!(ask("eth0", &[block, sure, mine]), None);
+        assert_eq!(ask("eth0", &[]), None, "alert mode");
+    }
 }

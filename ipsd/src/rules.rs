@@ -213,6 +213,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_action_is_refused() {
+        for action in ["Block", "drop", ""] {
+            let rule = json!([{"name": "x", "pattern": "y", "ports": [80], "action": action}]);
+            assert_eq!(
+                parse_rules(rule, "r.json").unwrap_err().to_string(),
+                format!("IPS refusing to start: rule 'x' has action {action:?}, which is not block or alert")
+            );
+        }
+    }
+
+    #[test]
     fn extra_ports() {
         assert_eq!(
             parse_extra_ports(Some("3000, 5433:5432")).unwrap(),

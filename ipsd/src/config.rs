@@ -294,4 +294,143 @@ mod tests {
         assert_eq!(n(" 1.2.3.4"), None);
         assert_eq!(n("1.2.3.4/255.0.255.0"), None);
     }
+
+    fn read(vars: &[(&str, &str)]) -> anyhow::Result<Config> {
+        let env = |name: &str| {
+            let found = vars.iter().find(|(n, _)| *n == name);
+            found.map(|(_, v)| v.to_string())
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        Config::from_env(&env, &root.join("../Configurations/rules.json"))
+    }
+
+    #[test]
+    fn without_settings_it_watches_and_blocks_nothing() {
+        let c = read(&[]).unwrap();
+        assert_eq!((c.mode.as_str(), c.confirm_block), ("alert", false));
+        assert_eq!(c.interface_override, None);
+        assert_eq!((c.threshold_count, c.threshold_window_seconds), (5, 60));
+        assert_eq!((c.block_timeout_seconds, c.block_max), (86400, 65536));
+        assert_eq!((c.num_workers, c.queue_maxsize), (1, 10000));
+        assert_eq!(c.heartbeat_seconds, 10.0);
+        assert!(c.decode_payloads && c.siem_emit && !c.operator_allowlist);
+        assert_eq!(
+            (c.siem_host.as_str(), c.siem_port.as_str()),
+            ("127.0.0.1", "5140")
+        );
+        assert!(Path::new(&c.log_file).is_absolute() && c.log_file.ends_with("ips_events.log"));
+        assert!(c.is_allowed("127.0.0.1") && c.is_allowed("::1") && !c.is_allowed("192.0.2.4"));
+        assert!(c.monitored_ports.contains(&80) && c.bpf_filter.contains("dst port 80"));
+    }
+
+    #[test]
+    fn every_setting_is_read() {
+        let c = read(&[
+            ("IPS_MODE", " BLOCK "),
+            ("IPS_CONFIRM_BLOCK", "yes"),
+            ("IPS_INTERFACE", "eth0"),
+            ("IPS_HEARTBEAT_SECONDS", "2.5"),
+            ("IPS_BLOCK_TIMEOUT", "2147483"),
+            ("IPS_BLOCK_MAX", "9"),
+            ("IPS_CONNTRACK_CHECK", "OFF"),
+            ("IPS_FIREWALL", "nftables"),
+            ("IPS_NUM_WORKERS", "8"),
+            ("IPS_QUEUE_MAXSIZE", "500"),
+            ("IPS_DECODE_PAYLOADS", "0"),
+            ("SOC_INGEST_HOST", "192.0.2.50"),
+            ("SOC_INGEST_PORT", "6000"),
+        ])
+        .unwrap();
+        assert_eq!((c.mode.as_str(), c.confirm_block), ("block", true));
+        assert_eq!(c.interface_override.as_deref(), Some("eth0"));
+        assert_eq!(c.heartbeat_seconds, 2.5);
+        assert_eq!((c.block_timeout_seconds, c.block_max), (2147483, 9));
+        assert_eq!(c.conntrack_check, "off");
+        assert_eq!(c.firewall, "nftables");
+        assert_eq!((c.num_workers, c.queue_maxsize), (8, 500));
+        assert!(!c.decode_payloads);
+        assert_eq!(
+            (c.siem_host.as_str(), c.siem_port.as_str()),
+            ("192.0.2.50", "6000")
+        );
+    }
+
+    #[test]
+    fn the_allowlist_takes_addresses_and_networks() {
+        let list = "198.51.100.0/24, 203.0.113.7,192.0.2.4/255.255.255.0,2001:db8::/32,\
+                    ::ffff:10.0.0.9,::ffff:10.1.0.0/120";
+        let c = read(&[
+            ("IPS_ALLOWED_IPS", list),
+            ("SSH_CLIENT", "10.9.9.9 50000 22"),
+        ])
+        .unwrap();
+        for ip in [
+            "198.51.100.200",
+            "203.0.113.7",
+            "192.0.2.77",
+            "2001:db8::5",
+            "10.0.0.9",
+            "10.1.0.8",
+            "10.9.9.9",
+            "127.0.0.1",
+        ] {
+            assert!(c.is_allowed(ip), "{ip}");
+        }
+        for ip in [
+            "203.0.113.8",
+            "10.0.0.8",
+            "10.1.1.1",
+            "2001:db9::1",
+            "nonsense",
+        ] {
+            assert!(!c.is_allowed(ip), "{ip}");
+        }
+        assert!(c.operator_allowlist);
+        // The SSH peer is allowed, but does not count as the operator's list.
+        assert!(
+            !read(&[("SSH_CLIENT", "10.9.9.9 50000 22")])
+                .unwrap()
+                .operator_allowlist
+        );
+    }
+
+    #[test]
+    fn extra_ports_borrow_the_rules_of_another() {
+        let c = read(&[("IPS_EXTRA_PORTS", "3000,5433:5432")]).unwrap();
+        let on = |port| c.rules.iter().filter(|r| r.ports.contains(&port)).count();
+        assert!(on(3000) > 0 && on(3000) == on(80));
+        assert!(on(5433) > 0 && on(5433) == on(5432));
+        assert_eq!(c.extra_ports[0], (3000, 80, on(80)));
+        assert!(c.bpf_filter.contains("dst port 3000"));
+    }
+
+    /// A setting that cannot be right stops ipsd, and the text names it.
+    #[test]
+    fn bad_settings_are_refused_by_name() {
+        for (name, value) in [
+            ("IPS_MODE", "prevent"),
+            ("IPS_ALLOWED_IPS", "not-an-ip"),
+            ("IPS_HEARTBEAT_SECONDS", "-1"),
+            ("IPS_HEARTBEAT_SECONDS", "nan"),
+            ("IPS_BLOCK_TIMEOUT", "0"),
+            ("IPS_BLOCK_TIMEOUT", "2147484"),
+            ("IPS_BLOCK_MAX", "lots"),
+            ("IPS_CONNTRACK_CHECK", "maybe"),
+            ("IPS_FIREWALL", "pf"),
+            ("IPS_NUM_WORKERS", "0"),
+            ("IPS_EXTRA_PORTS", "3000:9999"),
+            ("IPS_EXTRA_PORTS", "http"),
+            ("IPS_EXTRA_PORTS", "70000"),
+            ("SOC_INGEST_PORT", "514O"),
+            ("SOC_INGEST_PORT", "0"),
+            ("SOC_INGEST_PORT", "70000"),
+            ("SOC_INGEST_PORT", " 5140"),
+            ("SOC_INGEST_PORT", ""),
+        ] {
+            let why = read(&[(name, value)]).expect_err(name).to_string();
+            assert!(why.contains(name), "{name}={value:?}: {why}");
+        }
+        // The port does not matter when nothing is sent.
+        assert!(read(&[("SOC_INGEST_PORT", "514O"), ("IPS_SIEM_EMIT", "0")]).is_ok());
+    }
 }

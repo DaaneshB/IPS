@@ -177,13 +177,30 @@ is the reference.
 
 ```powershell
 cd ipsd
-cargo build --release                    # replay only: builds anywhere
+cargo build --release                    # everything but live capture: builds anywhere
 cargo build --release --features live    # + live capture: libpcap (Linux) or the Npcap SDK (Windows)
 cargo test --release
 cd ..
 .\ipsd\target\release\ipsd replay --pcap eval-out\attack-vectors.pcap --events - --log alerts.log
 .\ipsd\target\release\ipsd config --dump
 python tools/ips_eval.py run --engine ipsd --pcap eval-out\evasion.pcap
+```
+
+Three commands need no network and no privileges, on any system:
+
+| | |
+|---|---|
+| `ipsd replay --pcap FILE` | read a capture once and report what is in it |
+| `ipsd demo --pcap demo/traffic.pcap` | play a capture into `ips_events.log`, over and over, as if it were live (`IPS_LOG_FILE` names another file); the SIEM's `run-stack` uses it |
+| `ipsd match` | say which rules match: reads lines such as `{"payload": "GET /?q=1 union select 1", "port": 80}`, answers each with a list, the rule that names the alert first; the SIEM's and labctl's tests use it |
+
+`demo/traffic.pcap` is synthetic, made by `tools/make_demo_pcap.py`.
+
+To watch a lab target on your own computer (Docker, no administrator rights;
+it reports and never blocks):
+
+```
+python tools/watch_lab.py juice-shop
 ```
 
 Live, on Linux (the honeypot VPS):
@@ -376,7 +393,8 @@ What is tested, and how:
   refused, and what the sensor needs still works. Needs root.
 
 When `rules.json` changes, regenerate the matcher vectors with
-`python -m tools.export_matcher_vectors`.
+`python -m tools.export_matcher_vectors` and the demo capture with
+`python -m tools.make_demo_pcap`.
 
 KNOWN LIMITATIONS: IPv6 blocking is implemented (in every backend) but the namespace test skips it where the kernel has no
 IPv6, as the development container's did. Windows live capture builds

@@ -26,6 +26,17 @@
 //!       `blocked` field of every SIEM message is false. --no-reassembly
 //!       looks at each packet alone, as the Python sensor does.
 //!
+//!   ipsd match [--rules FILE]
+//!       Which rules a payload trips. One JSON object a line on stdin,
+//!       {"payload": "GET /...", "port": 80}; for each, one line on stdout,
+//!       [{"name": ..., "pattern": ...}, ...], in the order an alert names
+//!       them. The SIEM's and labctl's tests ask this way.
+//!
+//!   ipsd demo --pcap FILE [--rules FILE] [--rate N] [--seconds N]
+//!       Play a capture into IPS_LOG_FILE, over and over, as if its packets
+//!       were arriving now: N a second (default 8), for N seconds (default
+//!       until Ctrl+C). See demo.rs.
+//!
 //!   ipsd config --dump [--rules FILE]
 //!       Print the configuration the environment produces, as JSON, or
 //!       {"error": ...} with the Python sensor's refusal text.
@@ -49,12 +60,12 @@ use pcap_file::pcap::PcapReader;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE] [--no-reassembly]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
+pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE] [--no-reassembly]\n       ipsd match [--rules FILE]\n       ipsd demo --pcap FILE [--rules FILE] [--rate N] [--seconds N]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
 
 pub(crate) fn parse_flags(
     args: &[String],
@@ -109,6 +120,39 @@ fn config_dump(args: &[String]) -> Result<ExitCode> {
     }
 }
 
+/// `ipsd match`: see the top of this file.
+fn match_payloads(args: &[String]) -> Result<ExitCode> {
+    #[derive(serde::Deserialize)]
+    struct Question {
+        payload: String,
+        port: u16,
+    }
+    let flags = parse_flags(args, &["--rules"], &[])?;
+    let cfg = Config::from_env(&env, &rules_path(&flags))?;
+    let matcher = Matcher::new(cfg.rules, cfg.decode_payloads)?;
+    let mut out = std::io::stdout().lock();
+    for (n, line) in std::io::stdin().lock().lines().enumerate() {
+        let q: Question = serde_json::from_str(&line?)
+            .with_context(|| format!("line {}: not a payload and a port", n + 1))?;
+        let found: Vec<_> = (matcher.find_all(&q.payload, q.port).iter())
+            .map(|r| json!({"name": r.name, "pattern": r.pattern}))
+            .collect();
+        writeln!(out, "{}", json!(found))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn open_pcap(path: &str) -> Result<(PcapReader<BufReader<File>>, Link)> {
+    let file = File::open(path).with_context(|| format!("cannot read {path}"))?;
+    let reader = PcapReader::new(BufReader::new(file))
+        .with_context(|| format!("{path} is not a classic pcap file (pcapng is not read yet)"))?;
+    let dlt = reader.header().datalink;
+    let Some(link) = Link::from_linktype(u32::from(dlt) as i32) else {
+        bail!("{path}: link type {dlt:?} is not supported (Ethernet, raw IP, loopback/NULL, Linux cooked)");
+    };
+    Ok((reader, link))
+}
+
 fn open_out(path: Option<&String>) -> Result<Option<Box<dyn Write>>> {
     Ok(match path.map(String::as_str) {
         None => None,
@@ -144,13 +188,7 @@ fn replay(args: &[String]) -> Result<ExitCode> {
     let cfg = Config::from_env(&env, &rules_path(&flags))?;
     let matcher = Matcher::new(cfg.rules.clone(), cfg.decode_payloads)?;
 
-    let file = File::open(pcap).with_context(|| format!("cannot read {pcap}"))?;
-    let mut reader = PcapReader::new(BufReader::new(file))
-        .with_context(|| format!("{pcap} is not a classic pcap file (pcapng is not read yet)"))?;
-    let dlt = reader.header().datalink;
-    let Some(link) = Link::from_linktype(u32::from(dlt) as i32) else {
-        bail!("{pcap}: link type {dlt:?} is not supported (Ethernet, raw IP, loopback/NULL, Linux cooked)");
-    };
+    let (mut reader, link) = open_pcap(pcap)?;
 
     let mut events = open_out(flags.get("--events"))?;
     let mut log = open_out(flags.get("--log"))?;
@@ -378,6 +416,7 @@ fn run(args: &[String]) -> Result<ExitCode> {
     live::run(args)
 }
 
+mod demo;
 #[cfg(feature = "live")]
 mod live;
 
@@ -389,6 +428,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("replay") => replay(&args[1..]),
+        Some("match") => match_payloads(&args[1..]),
+        Some("demo") => demo::run(&args[1..]),
         Some("config") => config_dump(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("status") => status(&args[1..]),
