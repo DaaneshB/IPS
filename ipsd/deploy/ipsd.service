@@ -11,16 +11,16 @@
 # It starts in alert mode. Switch to block only after watching what it alerts
 # on: IPS_MODE=block, IPS_CONFIRM_BLOCK=1 on a non-loopback interface, and
 # CAP_NET_ADMIN on the two capability lines below. `ipsd status` says how it
-# is doing. Undo every block with `ipsd unblock --all`.
+# is doing.
 #
 # The VPS needs: apt install libpcap0.8 nftables conntrack
 #
 # Blocks live in ipsd's own nftables table (nft list table inet ipsd). They
 # survive a restart of ipsd, also into alert mode, and not a reboot.
-# `ipsd unblock --all` lifts them, and those an older ipsd made with ipset.
+# `ipsd unblock --all` lifts them.
 
 [Unit]
-Description=ipsd signature IPS (Rust)
+Description=ipsd signature IPS
 After=network-online.target
 Wants=network-online.target
 
@@ -34,7 +34,6 @@ AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
 NoNewPrivileges=yes
 Environment=IPS_MODE=alert
-Environment=IPS_FIREWALL=nftables
 Environment=IPS_LOG_FILE=/var/log/ipsd/ips_events.log
 LogsDirectory=ipsd
 ExecStart=/usr/local/bin/ipsd run --rules /etc/ipsd/rules.json

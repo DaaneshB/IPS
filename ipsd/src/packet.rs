@@ -1,17 +1,8 @@
-//! Field extraction, mirroring `Handling.sniffer.extract_packet`: the source
-//! address, the destination port, the payload decoded as UTF-8 with invalid
+//! What one captured frame says: the source address, the destination port, the payload decoded as UTF-8 with invalid
 //! bytes dropped, and whether the source is proven enough to block.
 //!
-//! KNOWN DIFFERENCE: the Python sensor inspects a payload only when scapy
-//! leaves it as a `Raw` layer. Where scapy has a dissector bound to the port
-//! (DNS on 53, SMB on 445, NTP, SNMP, ...) and the bytes parse as that
-//! protocol, Python never inspects them. This extracts every non-empty TCP
-//! or UDP payload. None of the ports in rules.json is affected today (their
-//! text payloads stay `Raw`, which the parity test checks on the whole eval
-//! corpus), but a rule on such a port would see more traffic here.
-//!
 //! KNOWN LIMITATION: an IP fragment carries no transport header that can be
-//! trusted, so a fragmented packet is skipped (neither sensor puts fragments
+//! trusted, so a fragmented packet is skipped (ipsd does not put fragments
 //! back together). Later fragments are counted.
 
 use etherparse::{
@@ -40,7 +31,7 @@ pub enum Link {
     Ethernet,
     /// DLT_RAW / LINKTYPE_IPV4 / LINKTYPE_IPV6: the frame is the IP packet.
     RawIp,
-    /// DLT_NULL: a 4-byte address family, then IP. Npcap's loopback device.
+    /// DLT_NULL: a 4-byte address family, then IP.
     Null,
     /// LINKTYPE_LINUX_SLL: a 16-byte cooked header (`-i any` on Linux).
     LinuxSll,
@@ -111,7 +102,7 @@ impl Packet<'_> {
 
 /// Lax on purpose: a length field that disagrees with the captured bytes
 /// (snapped or GRO-merged frame) still has a payload worth inspecting, and
-/// so does the first fragment. scapy, the reference, reads both.
+/// so does the first fragment.
 pub fn parse(frame: &[u8], link: Link) -> Result<Packet<'_>, Skip> {
     let ip = |b| LaxSlicedPacket::from_ip(b).map_err(|_| Skip::Unparsed);
     let sliced = match link {
@@ -198,12 +189,6 @@ pub fn parse(frame: &[u8], link: Link) -> Result<Packet<'_>, Skip> {
     })
 }
 
-/// The owned form the queue carries (and the replay/parity tests use).
-pub fn extract(frame: &[u8], link: Link) -> Option<Extracted> {
-    let p = parse(frame, link).ok()?;
-    (!p.payload.is_empty()).then(|| p.into())
-}
-
 impl From<Packet<'_>> for Extracted {
     fn from(p: Packet<'_>) -> Self {
         Extracted {
@@ -221,6 +206,11 @@ impl From<Packet<'_>> for Extracted {
 mod tests {
     use super::*;
     use etherparse::PacketBuilder;
+
+    fn extract(frame: &[u8], link: Link) -> Option<Extracted> {
+        let p = parse(frame, link).ok()?;
+        (!p.payload.is_empty()).then(|| p.into())
+    }
 
     fn tcp(ack: bool, syn: bool, payload: &[u8]) -> Vec<u8> {
         let mut b = PacketBuilder::ethernet2([0; 6], [1; 6])

@@ -122,24 +122,23 @@ def test_pcap_is_byte_for_byte_reproducible(tmp_path):
     assert (tmp_path / "a.pcap").read_bytes() == (tmp_path / "b.pcap").read_bytes()
 
 
+@pytest.mark.skipif(ips_eval.find_ipsd() is None, reason="ipsd not built (cargo build --release in ipsd/)")
 def test_replay_and_score_end_to_end(tmp_path):
     items = _small_corpus()
     ec.write_pcap(items, tmp_path / "t.pcap")
     ec.write_items(items, tmp_path / "t.items.jsonl")
 
-    events, timing = ips_eval.run_python(ips_eval._read_packets(tmp_path / "t.pcap"))
+    timing = ips_eval.replay(tmp_path / "t.pcap", tmp_path / "events.jsonl")
+    events = ips_eval.read_events(tmp_path / "events.jsonl")
     # 3 connections: one data segment, one data segment, two data segments.
     assert timing["payloads"] == 4
     assert all(e["blockable"] for e in events)          # PSH+ACK, handshake done
 
     result = ips_eval.score(ec.read_items(tmp_path / "t.items.jsonl"), events)
-    assert result["flagged"] == 1
-    assert not any(m.startswith("sqli ") for m in result["missed"])
+    assert (result["items"], result["flagged"]) == (3, 2)
     assert result["variants"]["plain"]["flagged"] == 1          # the attack, not the benign
-    # KNOWN GAP, asserted so it cannot change unnoticed: a keyword split
-    # across two TCP segments is not seen, because this sensor matches per
-    # packet. `ipsd` follows connections and finds it (test_rust_parity.py).
-    assert result["variants"]["split-segments"]["flagged"] == 0
+    # A keyword cut in two over two segments: only following the connection finds it.
+    assert result["variants"]["split-segments"]["flagged"] == 1
 
 
 def test_score_joins_on_source_address_and_port():
@@ -154,21 +153,6 @@ def test_score_joins_on_source_address_and_port():
     assert result["flagged_only_on_unblockable"] == 1
 
 
-# --- packet extraction (shared with the live sensor) ----------------------------
-
-def test_extract_packet_skips_what_the_sensor_skips():
-    from scapy.all import IP, TCP, Raw
-
-    from Handling import sniffer
-
-    assert sniffer.extract_packet(IP(src="192.0.2.5") / TCP(dport=80, flags="S")) is None
-    payload, src, port, blockable, sport = sniffer.extract_packet(
-        IP(src="192.0.2.5") / TCP(sport=40000, dport=80, flags="PA")
-        / Raw(load=b"GET / HTTP/1.1"))
-    assert (payload, src, port, blockable, sport) == (
-        "GET / HTTP/1.1", "192.0.2.5", 80, True, 40000)
-
-
 # --- the committed manifest ---------------------------------------------------------
 
 def test_baseline_inputs_have_not_changed_since_the_baseline_was_measured():
@@ -177,7 +161,7 @@ def test_baseline_inputs_have_not_changed_since_the_baseline_was_measured():
     `ips-eval baseline` and report the change against the old numbers."""
     paths = ec.input_paths(SIEM_ROOT, IPS_ROOT)
     if not all(p.exists() for p in paths.values()):
-        pytest.skip("the SIEM repository is not checked out beside this one")
+        pytest.skip("the SIEM repository is not checked out around this one")
     committed = json.loads(ips_eval.MANIFEST.read_text(encoding="utf-8"))["inputs"]
     current = {k: ec.text_sha256(p) for k, p in paths.items()}
     changed = sorted(k for k in committed if committed[k] != current.get(k))

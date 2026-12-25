@@ -3,18 +3,19 @@
 //!
 //! * makes sure that the source is real: ipsd saw it complete the handshake
 //!   (`flows.rs`), or conntrack knows the very connection that matched
-//!   (Linux). An ACK flag alone is evidence, not proof;
-//! * hands it to the firewall: nftables takes a whole batch in one
-//!   transaction (`nft.rs`), the older backends one address at a time;
+//!   (`conntrack.rs`);
+//! * hands it to the firewall, a whole batch in one transaction (`ledger.rs`);
 //! * logs what the firewall answered. `BLOCK` means the kernel took it.
 //!
-//! A source that should be blocked and is not stays *owed*: its next hit
-//! asks again, instead of having to reach the threshold once more.
+//! A source that should be blocked and is not stays *owed*: its next
+//! detection asks again, instead of having to reach the threshold once more.
 
-use crate::firewall::{self, Backend, Runner};
+use crate::conntrack::{self, Proof};
+use crate::ledger::{Batch, BlockResult, Ledger};
 use crate::logger::{Fields, Logger};
-use crate::nft::{BlockResult, Ledger, Nft};
-use std::collections::{HashMap, HashSet};
+use crate::nft::Nft;
+use crate::tool::{self, Runner};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -22,20 +23,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// A hung tool is killed after this.
-const TOOL_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Bounded, like `post_detection._block_queue`: a spray of spoofed sources
-/// used to grow the queue without limit, each request a conntrack run with
-/// real blocks waiting behind it. Overflow is dropped and counted.
-pub const QUEUE_MAX: usize = 1024;
-const BATCH: usize = 256;
+/// Bounded: a spray of forged sources would otherwise grow the queue without
+/// limit, each request a conntrack run with real blocks waiting behind it.
+/// Overflow is dropped and counted.
+const QUEUE_MAX: usize = 1024;
+const BATCH_MAX: usize = 256;
 /// How often the kernel's table is compared with the ledger.
 const RECONCILE: Duration = Duration::from_secs(10);
 
 /// How long a connection that conntrack did not know is not asked about
-/// again. Per connection: per address, one forged packet every 30 seconds
-/// kept its sender from being blocked.
+/// again. Not per address: one forged packet every 30 seconds would shield
+/// the real attacker at that address.
 const REFUSED_TTL: Duration = Duration::from_secs(30);
 /// How long a source stays owed, as long as the threshold's window.
 const OWED_TTL: Duration = Duration::from_secs(60);
@@ -47,6 +45,16 @@ const MAX_REMEMBERED: usize = 4096;
 /// from the network, and each may be refused or fail.
 const LINES_PER_MINUTE: u64 = 10;
 const MINUTE: Duration = Duration::from_secs(60);
+
+/// Forget what is over, or else everything: these lists come from the network.
+fn make_room<K>(map: &mut HashMap<K, Instant>, live: impl Fn(&Instant) -> bool) {
+    if map.len() >= MAX_REMEMBERED {
+        map.retain(|_, at| live(at));
+    }
+    if map.len() >= MAX_REMEMBERED {
+        map.clear();
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -71,15 +79,6 @@ impl Request {
     fn flow(&self) -> (String, u16, u16) {
         (self.ip.clone(), self.src_port, self.port)
     }
-}
-
-/// What conntrack says about one connection.
-#[derive(Debug, PartialEq, Eq)]
-enum Proof {
-    Confirmed,
-    NoSuchFlow,
-    /// It could not be asked. Never taken for proof.
-    Unknown(String),
 }
 
 /// At most [`LINES_PER_MINUTE`] lines, then a count.
@@ -110,18 +109,26 @@ impl Quiet {
     }
 }
 
+/// How to ban.
+pub struct Settings {
+    /// Ask conntrack about a source whose handshake ipsd did not see.
+    pub ask_conntrack: bool,
+    pub timeout: Duration,
+    /// Bans at one time.
+    pub max: usize,
+    pub allowed: Vec<ipnet::IpNet>,
+}
+
+/// Everything but the queue.
 pub struct Core {
-    pub backend: Backend,
-    pub conntrack_check: String,
-    pub block_timeout: i64,
-    pub block_max: i64,
+    ask_conntrack: bool,
+    timeout: Duration,
     runner: Arc<dyn Runner>,
     logger: Arc<Logger>,
-    /// Set by `prepare` for the nftables backend.
-    ledger: Mutex<Option<Ledger<Nft>>>,
-    /// Address -> when the block ends (iptables and netsh rules never do).
-    blocked: Mutex<HashMap<String, Option<Instant>>>,
-    ipset_ready: Mutex<HashSet<&'static str>>,
+    ledger: Mutex<Ledger<Nft>>,
+    /// Address -> when the ban ends. The ledger knows too, but is locked
+    /// while `nft` runs, and this is asked for every detection.
+    blocked: Mutex<HashMap<String, Instant>>,
     refused_flows: Mutex<HashMap<(String, u16, u16), Instant>>,
     /// Address -> when it may be asked for again.
     owed: Mutex<HashMap<String, Instant>>,
@@ -137,24 +144,47 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(
-        backend: Backend,
-        conntrack_check: &str,
-        block_timeout: i64,
-        block_max: i64,
+    /// Make sure blocking can work, before anything claims that it does:
+    /// conntrack answers, and the table is in place with the bans that an
+    /// earlier run left, less those of addresses that are allowlisted by now.
+    pub fn open(
+        settings: Settings,
         runner: Arc<dyn Runner>,
         logger: Arc<Logger>,
-    ) -> Self {
-        Core {
-            backend,
-            conntrack_check: conntrack_check.to_string(),
-            block_timeout,
-            block_max,
+    ) -> Result<Core, String> {
+        let Settings {
+            ask_conntrack,
+            timeout,
+            max,
+            allowed,
+        } = settings;
+        if ask_conntrack {
+            conntrack::works(&*runner).map_err(|why| {
+                format!(
+                    "conntrack cannot be asked whether a source is real: {why}\n  \
+                     Install the conntrack package. IPS_CONNTRACK_CHECK=off blocks without asking,\n  \
+                     and then anyone who can forge packets chooses who gets blocked."
+                )
+            })?;
+        }
+        let nft = Nft::new(&allowed, max, runner.clone());
+        let is_allowed = |ip: &IpAddr| allowed.iter().any(|net| net.contains(ip));
+        let ledger = Ledger::open(nft, max, timeout, is_allowed)
+            .map_err(|e| format!("the nftables table cannot be written: {e}"))?;
+        let blocked: HashMap<String, Instant> = (ledger.bans().iter())
+            .map(|ban| (ban.ip.to_string(), ban.until))
+            .collect();
+        logger.info(&format!(
+            "Firewall: nftables table inet ipsd is in place, {} ban(s) carried over",
+            blocked.len()
+        ));
+        Ok(Core {
+            ask_conntrack,
+            timeout,
             runner,
             logger,
-            ledger: Mutex::new(None),
-            blocked: Mutex::new(HashMap::new()),
-            ipset_ready: Mutex::new(HashSet::new()),
+            ledger: Mutex::new(ledger),
+            blocked: Mutex::new(blocked),
             refused_flows: Mutex::new(HashMap::new()),
             owed: Mutex::new(HashMap::new()),
             quiet_refused: Mutex::default(),
@@ -163,98 +193,7 @@ impl Core {
             failed: AtomicU64::new(0),
             unchecked: AtomicU64::new(0),
             check_failed: AtomicBool::new(false),
-        }
-    }
-
-    fn asks_conntrack(&self) -> bool {
-        self.backend != Backend::Netsh && self.conntrack_check != "off"
-    }
-
-    /// Make sure blocking can work, before anything claims that it does:
-    /// conntrack answers, the backend's own tools work, and the nftables
-    /// table is in place with the bans that an earlier run left. Addresses
-    /// that are allowlisted by now are let out of every backend.
-    pub fn prepare(&self, allowed: &[ipnet::IpNet]) -> Result<(), String> {
-        if self.asks_conntrack() {
-            let count = ["conntrack".to_string(), "-C".to_string()];
-            let why = match self.runner.run(&count, TOOL_TIMEOUT) {
-                Ok(o) if o.code == 0 => None,
-                Ok(o) => Some(o.stderr.trim().to_string()),
-                Err(e) => Some(e.to_string()),
-            };
-            if let Some(why) = why {
-                return Err(format!(
-                    "conntrack cannot be asked whether a source is real: {why}\n  \
-                     Install the conntrack package. IPS_CONNTRACK_CHECK=off blocks without asking,\n  \
-                     and then anyone who can forge packets chooses who gets blocked."
-                ));
-            }
-        }
-        match self.backend {
-            Backend::Nftables => self.open_ledger(allowed)?,
-            Backend::Ipset if !self.ensure_ipset("0.0.0.0") => {
-                return Err(
-                    "the ipset cannot be set up. Install the ipset and iptables packages.".into(),
-                )
-            }
-            Backend::Iptables => {
-                let list = &firewall::list_commands(self.backend)[0];
-                if !matches!(self.runner.run(list, TOOL_TIMEOUT), Ok(o) if o.code == 0) {
-                    return Err("iptables does not work here. Is it installed?".into());
-                }
-            }
-            _ => {}
-        }
-        self.release_allowed(allowed);
-        Ok(())
-    }
-
-    /// A block outlives the settings it was made under. Our table lets the
-    /// allowlist through, but not past a rule in another backend.
-    fn release_allowed(&self, allowed: &[ipnet::IpNet]) {
-        if self.backend == Backend::Netsh {
-            return;
-        }
-        let Ok(list) = firewall::list_blocked(self.backend, &*self.runner) else {
-            return;
-        };
-        let is_allowed = |a: &&String| {
-            let ip = firewall::host(a).parse::<IpAddr>();
-            ip.is_ok_and(|ip| allowed.iter().any(|net| net.contains(&ip)))
-        };
-        for a in list.found.iter().filter(is_allowed) {
-            let (level, msg) = match firewall::unblock(self.backend, a, &*self.runner) {
-                Ok(_) => (
-                    "INFO",
-                    format!("{a} is allowlisted now; its old block is removed"),
-                ),
-                Err(e) => (
-                    "ERROR",
-                    format!("An old block of an allowlisted address stays: {e}"),
-                ),
-            };
-            self.event(level, Some(firewall::host(a)), &msg);
-        }
-    }
-
-    fn open_ledger(&self, allowed: &[ipnet::IpNet]) -> Result<(), String> {
-        let max = self.block_max.max(1) as usize;
-        let nft = Nft::new(allowed, max, self.runner.clone());
-        let timeout = Duration::from_secs(self.block_timeout.max(1) as u64);
-        let ledger = Ledger::open(nft, max, timeout, |ip| {
-            allowed.iter().any(|net| net.contains(ip))
         })
-        .map_err(|e| format!("the nftables table cannot be written: {e}"))?;
-        let mut blocked = lock(&self.blocked);
-        for ban in ledger.bans() {
-            blocked.insert(ban.ip.to_string(), Some(ban.until));
-        }
-        self.logger.info(&format!(
-            "Firewall: nftables table inet ipsd is in place, {} ban(s) carried over",
-            blocked.len()
-        ));
-        *lock(&self.ledger) = Some(ledger);
-        Ok(())
     }
 
     fn is_refused_flow(&self, flow: &(String, u16, u16)) -> bool {
@@ -264,41 +203,29 @@ impl Core {
     }
 
     pub fn is_blocked(&self, ip: &str) -> bool {
-        let mut b = lock(&self.blocked);
-        match b.get(ip) {
-            None => false,
-            Some(Some(until)) if *until <= Instant::now() => {
-                b.remove(ip);
-                false
-            }
-            Some(_) => true,
-        }
+        lock(&self.blocked)
+            .get(ip)
+            .is_some_and(|until| *until > Instant::now())
     }
 
     fn mark_blocked(&self, ip: &str) {
-        let expires = matches!(self.backend, Backend::Ipset | Backend::Nftables);
-        let until =
-            expires.then(|| Instant::now() + Duration::from_secs(self.block_timeout.max(0) as u64));
-        lock(&self.blocked).insert(ip.to_string(), until);
+        let now = Instant::now();
+        lock(&self.blocked).insert(ip.to_string(), now + self.timeout);
     }
 
     /// Blocks in force that this process knows of.
     pub fn blocked_now(&self) -> usize {
         let now = Instant::now();
-        let b = lock(&self.blocked);
-        b.values().filter(|u| u.map_or(true, |t| t > now)).count()
+        let mut blocked = lock(&self.blocked);
+        blocked.retain(|_, until| *until > now);
+        blocked.len()
     }
 
-    /// The next hit from `ip`, after `pause`, asks again.
+    /// The next detection from `ip`, after `pause`, asks again.
     fn owe(&self, ip: &str, pause: Duration) {
         let now = Instant::now();
         let mut owed = lock(&self.owed);
-        if owed.len() >= MAX_REMEMBERED {
-            owed.retain(|_, from| now < *from + OWED_TTL);
-            if owed.len() >= MAX_REMEMBERED {
-                owed.clear();
-            }
-        }
+        make_room(&mut owed, |from| now < *from + OWED_TTL);
         owed.insert(ip.to_string(), now + pause);
     }
 
@@ -325,71 +252,16 @@ impl Core {
     }
 
     fn confirm(&self, r: &Request) -> Proof {
-        if r.proven || !self.asks_conntrack() {
+        if r.proven || !self.ask_conntrack {
             return Proof::Confirmed;
         }
-        let cmd = firewall::conntrack_command(&r.ip, r.src_port, &r.dst, r.port);
-        match self.runner.run(&cmd, TOOL_TIMEOUT) {
-            Ok(o) if o.code == 0 && firewall::handshake_in(&o.stdout) => Proof::Confirmed,
-            Ok(o) if o.code == 0 || o.stderr.contains("doesn't exist") => Proof::NoSuchFlow,
-            Ok(o) => Proof::Unknown(format!("conntrack: {}", o.stderr.trim())),
-            Err(e) => Proof::Unknown(format!("conntrack: {e}")),
-        }
-    }
-
-    fn ensure_ipset(&self, ip: &str) -> bool {
-        let name = firewall::set_name(ip);
-        if self
-            .ipset_ready
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(name)
-        {
-            return true;
-        }
-        let [create, check, insert] =
-            firewall::ipset_setup_commands(ip, self.block_timeout, self.block_max);
-        let ok = |cmd: &[String]| {
-            self.runner
-                .run(cmd, TOOL_TIMEOUT)
-                .map(|o| o.code == 0)
-                .unwrap_or(false)
-        };
-        if !ok(&create) {
-            return false;
-        }
-        if !ok(&check) && !ok(&insert) {
-            return false;
-        }
-        self.ipset_ready
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name);
-        true
-    }
-
-    /// ipset, iptables, ip6tables, netsh: one address, one command.
-    fn block_one(&self, ip: &str) -> BlockResult {
-        if self.backend == Backend::Ipset && !self.ensure_ipset(ip) {
-            let set = firewall::set_name(ip);
-            return BlockResult::Failed(format!("could not set up ipset {set}"));
-        }
-        let check = firewall::check_command(self.backend, ip);
-        if matches!(self.runner.run(&check, TOOL_TIMEOUT), Ok(o) if o.code == 0) {
-            return BlockResult::Already;
-        }
-        let block = firewall::block_command(self.backend, ip);
-        match self.runner.run(&block, TOOL_TIMEOUT) {
-            Ok(o) if o.code == 0 => BlockResult::Blocked,
-            Ok(o) => BlockResult::Failed(format!("{}: {}", block[0], o.stderr.trim())),
-            Err(e) => BlockResult::Failed(e.to_string()),
-        }
+        conntrack::ask(&*self.runner, &r.ip, r.src_port, &r.dst, r.port)
     }
 
     /// The thread's work for one batch: proof, firewall, report. Stops
     /// between two requests when `stop` is set; returns how many it left.
-    pub fn execute(&self, batch: &[Request], stop: &AtomicBool) -> usize {
-        let mut proven: Vec<&Request> = Vec::new();
+    fn execute(&self, batch: &[Request], stop: &AtomicBool) -> usize {
+        let mut proven: Vec<(&Request, IpAddr)> = Vec::new();
         // conntrack hung: the others in this batch would hang one by one,
         // and the firewall is not looked after in the meantime.
         let mut hung: Option<String> = None;
@@ -403,30 +275,28 @@ impl Core {
                 None => self.confirm(r),
             };
             match proof {
-                Proof::Confirmed if self.backend == Backend::Nftables => proven.push(r),
-                Proof::Confirmed => self.report(r, self.block_one(&r.ip)),
-                Proof::NoSuchFlow => {
-                    self.report(r, BlockResult::Refused("no completed TCP connection"))
-                }
+                Proof::Confirmed => match r.ip.parse() {
+                    Ok(ip) => proven.push((r, ip)),
+                    Err(_) => self.fail(&r.ip, "not an address"),
+                },
+                Proof::NoSuchFlow => self.refuse(r),
                 Proof::Unknown(why) => {
-                    if asked.elapsed() >= TOOL_TIMEOUT {
+                    if asked.elapsed() >= tool::TIMEOUT {
                         hung = Some(why.clone());
                     }
-                    self.report(r, BlockResult::Failed(why));
+                    self.fail(&r.ip, &why);
                 }
             }
         }
         if proven.is_empty() {
             return 0;
         }
-        let ips: Vec<IpAddr> = proven.iter().filter_map(|r| r.ip.parse().ok()).collect();
-        let mut ledger = lock(&self.ledger);
-        let Some(ledger) = ledger.as_mut().filter(|_| ips.len() == proven.len()) else {
-            let why = BlockResult::Failed("the firewall was not prepared".into());
-            proven.iter().for_each(|r| self.report(r, why.clone()));
-            return 0;
-        };
-        let (results, evicted, repaired) = ledger.block(&ips);
+        let ips: Vec<IpAddr> = proven.iter().map(|(_, ip)| *ip).collect();
+        let Batch {
+            results,
+            evicted,
+            repaired,
+        } = lock(&self.ledger).block(&ips);
         self.repaired(repaired);
         for ip in &evicted {
             lock(&self.blocked).remove(&ip.to_string());
@@ -438,7 +308,7 @@ impl Core {
             );
             self.event("WARNING", None, &msg);
         }
-        for (r, result) in proven.iter().zip(results) {
+        for ((r, _), result) in proven.iter().zip(results) {
             self.report(r, result);
         }
         0
@@ -458,32 +328,25 @@ impl Core {
                 let msg = format!("Blocked IP: {ip}");
                 self.logger.event("BLOCK", &msg, fields);
             }
-            BlockResult::Already => {
-                // Its end is the ledger's, not a new one.
-                if !self.is_blocked(ip) {
-                    self.mark_blocked(ip);
-                }
-            }
-            BlockResult::Refused(why) => {
-                self.refused.fetch_add(1, Ordering::Relaxed);
-                let now = Instant::now();
-                {
-                    let mut flows = lock(&self.refused_flows);
-                    if flows.len() >= MAX_REMEMBERED {
-                        flows.retain(|_, until| *until > now);
-                        if flows.len() >= MAX_REMEMBERED {
-                            flows.clear();
-                        }
-                    }
-                    flows.insert(r.flow(), now + REFUSED_TTL);
-                }
-                self.owe(ip, Duration::ZERO);
-                if lock(&self.quiet_refused).allow(now) {
-                    let msg = format!("Not blocking {ip}: {why} (possible spoofed source)");
-                    self.event("INFO", Some(ip), &msg);
-                }
-            }
+            BlockResult::Already => {}
             BlockResult::Failed(why) => self.fail(ip, &why),
+        }
+    }
+
+    /// Conntrack does not know the connection as a completed one.
+    fn refuse(&self, r: &Request) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        let (ip, now) = (r.ip.as_str(), Instant::now());
+        {
+            let mut flows = lock(&self.refused_flows);
+            make_room(&mut flows, |until| *until > now);
+            flows.insert(r.flow(), now + REFUSED_TTL);
+        }
+        self.owe(ip, Duration::ZERO);
+        if lock(&self.quiet_refused).allow(now) {
+            let msg =
+                format!("Not blocking {ip}: no completed TCP connection (possible spoofed source)");
+            self.event("INFO", Some(ip), &msg);
         }
     }
 
@@ -508,11 +371,8 @@ impl Core {
 
     /// Compare the kernel's table with the ledger, and mend it.
     fn reconcile(&self) {
-        let mut ledger = lock(&self.ledger);
-        let Some(ledger) = ledger.as_mut() else {
-            return;
-        };
-        match ledger.reconcile() {
+        let checked = lock(&self.ledger).reconcile();
+        match checked {
             Ok(r) => {
                 if self.check_failed.swap(false, Ordering::Relaxed) {
                     self.event("INFO", None, "The firewall can be checked again");
@@ -560,7 +420,7 @@ pub struct Blocker {
     tx: Mutex<Option<SyncSender<Request>>>,
     pending: Arc<AtomicUsize>,
     /// Requests dropped because the queue was full.
-    pub dropped: AtomicUsize,
+    dropped: AtomicUsize,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -572,7 +432,7 @@ fn run(core: &Core, rx: &Receiver<Request>, pending: &AtomicUsize, stop: &Atomic
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(first) => {
                 let mut batch = vec![first];
-                batch.extend(rx.try_iter().take(BATCH - 1));
+                batch.extend(rx.try_iter().take(BATCH_MAX - 1));
                 #[cfg(feature = "fault")]
                 if batch.iter().any(|r| r.attack == "KILL-BLOCKER") {
                     return;
@@ -599,7 +459,7 @@ impl Blocker {
         Self::start_bounded(core, QUEUE_MAX)
     }
 
-    pub fn start_bounded(core: Core, capacity: usize) -> Blocker {
+    fn start_bounded(core: Core, capacity: usize) -> Blocker {
         let core = Arc::new(core);
         let (tx, rx) = sync_channel(capacity);
         let pending = Arc::new(AtomicUsize::new(0));
@@ -693,48 +553,91 @@ impl Blocker {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::firewall::Output;
+    use crate::tool::Output;
 
-    /// Records every command; answers by the first word that matches.
+    const NO_BANS: &str = r#"{"nftables": []}"#;
+    /// A firewall that takes everything.
+    pub const NFT: [(&str, i32, &str); 2] = [("nft -j", 0, NO_BANS), ("nft", 0, "rules")];
+
+    /// Records every command; answers by the first beginning that matches. A
+    /// tool without an answer is not installed.
     pub struct Fake {
-        pub calls: Mutex<Vec<String>>,
-        pub answers: Vec<(&'static str, i32, &'static str)>,
+        calls: Mutex<Vec<String>>,
+        answers: Vec<(&'static str, i32, &'static str)>,
+        /// Every tool fails.
+        pub broken: AtomicBool,
     }
 
-    impl Runner for Fake {
-        fn feed(&self, cmd: &[String], input: &str, _t: Duration) -> std::io::Result<Output> {
-            let line = format!("{} {input}", cmd.join(" ")).trim_end().to_string();
-            self.calls.lock().unwrap().push(line.clone());
-            for (prefix, code, stdout) in &self.answers {
-                if line.starts_with(prefix) {
-                    return Ok(Output {
-                        code: *code,
-                        stdout: stdout.to_string(),
-                        stderr: String::new(),
-                    });
-                }
+    impl Fake {
+        pub fn new(answers: &[(&'static str, i32, &'static str)]) -> Fake {
+            Fake {
+                calls: Mutex::default(),
+                answers: answers.to_vec(),
+                broken: AtomicBool::new(false),
             }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "not installed",
-            ))
+        }
+
+        pub fn calls(&self) -> Vec<String> {
+            lock(&self.calls).clone()
+        }
+
+        /// The transactions that ban `ip`.
+        pub fn bans(&self, ip: &str) -> usize {
+            let ban = format!("{{ {ip} timeout ");
+            self.calls().iter().filter(|c| c.contains(&ban)).count()
         }
     }
 
-    fn core(
-        backend: Backend,
-        conntrack: &str,
-        answers: Vec<(&'static str, i32, &'static str)>,
-    ) -> (Core, Arc<Fake>) {
-        let fake = Arc::new(Fake {
-            calls: Mutex::new(vec![]),
-            answers,
-        });
-        let logger = Arc::new(Logger::new(None, false));
-        (
-            Core::new(backend, conntrack, 60, 100, fake.clone(), logger),
-            fake,
-        )
+    impl Runner for Fake {
+        fn feed(&self, cmd: &[String], input: &str, _: Duration) -> std::io::Result<Output> {
+            let line = format!("{} {input}", cmd.join(" ")).trim_end().to_string();
+            let answer = self.answers.iter().find(|(a, _, _)| line.starts_with(a));
+            lock(&self.calls).push(line.clone());
+            let (_, code, text) = *answer.ok_or(std::io::ErrorKind::NotFound)?;
+            let code = if self.broken.load(Ordering::SeqCst) {
+                1
+            } else {
+                code
+            };
+            let (stdout, stderr) = if code == 0 { (text, "") } else { ("", text) };
+            Ok(Output {
+                code,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            })
+        }
+    }
+
+    fn open(ask_conntrack: bool, max: usize, runner: Arc<dyn Runner>) -> Result<Core, String> {
+        let settings = Settings {
+            ask_conntrack,
+            timeout: Duration::from_secs(60),
+            max,
+            allowed: vec!["203.0.113.0/24".parse().unwrap()],
+        };
+        Core::open(settings, runner, Arc::new(Logger::new(None, false)))
+    }
+
+    /// Conntrack is not asked, and the firewall takes everything.
+    pub fn core() -> (Core, Arc<Fake>) {
+        let fake = Arc::new(Fake::new(&NFT));
+        (open(false, 100, fake.clone()).unwrap(), fake)
+    }
+
+    /// Conntrack works, and says this about every connection.
+    fn core_asking(code: i32, text: &'static str) -> (Core, Arc<Fake>) {
+        let tools = [
+            ("conntrack -C", 0, "7"),
+            ("conntrack -G", code, text),
+            NFT[0],
+            NFT[1],
+        ];
+        let fake = Arc::new(Fake::new(&tools));
+        (open(true, 100, fake.clone()).unwrap(), fake)
+    }
+
+    fn count(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
     }
 
     static GO: AtomicBool = AtomicBool::new(false);
@@ -754,28 +657,17 @@ pub mod tests {
 
     #[test]
     fn conntrack_is_asked_about_the_matching_flow() {
-        let fake = Arc::new(Fake {
-            calls: Mutex::new(vec![]),
-            answers: vec![
-                ("conntrack", 0, ""),
-                ("iptables -C", 1, ""),
-                ("iptables -I", 0, ""),
-            ],
-        });
-        let c = Core::new(
-            Backend::Iptables,
-            "auto",
-            60,
-            100,
-            fake.clone(),
-            Arc::new(Logger::new(None, false)),
-        );
+        let (c, fake) = core_asking(0, "");
+        let asked = || {
+            let calls = fake.calls();
+            calls
+                .iter()
+                .filter(|c| c.starts_with("conntrack -G"))
+                .count()
+        };
         c.execute(&[req("192.0.2.9")], &GO);
-        let calls = fake.calls.lock().unwrap().clone();
-        assert_eq!(
-            calls[0],
-            "conntrack -G -p tcp -s 192.0.2.9 -d 192.0.2.1 --sport 40000 --dport 80"
-        );
+        assert_eq!((asked(), fake.bans("192.0.2.9")), (1, 0));
+        assert!(!c.is_blocked("192.0.2.9"));
         // That connection is not asked about again; another one is, at once.
         assert!(c.is_refused_flow(&("192.0.2.9".into(), 40000, 80)));
         assert!(!c.is_refused_flow(&("192.0.2.9".into(), 40001, 80)));
@@ -789,31 +681,13 @@ pub mod tests {
         b.block(req("192.0.2.9")); // refused a moment ago: not asked again
         b.block(seen);
         b.flush(Duration::from_secs(2));
-        let calls = fake.calls.lock().unwrap().clone();
-        assert_eq!(
-            calls.iter().filter(|c| c.starts_with("conntrack")).count(),
-            1
-        );
+        assert_eq!(asked(), 1);
         assert!(b.core.is_blocked("192.0.2.9"));
     }
 
     #[test]
     fn a_full_queue_drops_instead_of_growing() {
-        let fake = Arc::new(Fake {
-            calls: Mutex::new(vec![]),
-            answers: vec![("iptables -C", 1, ""), ("iptables -I", 0, "")],
-        });
-        let b = Blocker::start_bounded(
-            Core::new(
-                Backend::Iptables,
-                "off",
-                60,
-                100,
-                fake,
-                Arc::new(Logger::new(None, false)),
-            ),
-            0,
-        );
+        let b = Blocker::start_bounded(core().0, 0);
         for i in 0..200u32 {
             b.block(req(&format!("198.51.{}.{}", i / 250, i % 250)));
         }
@@ -821,151 +695,87 @@ pub mod tests {
         assert!(!lock(&b.core.owed).is_empty(), "their next hit asks again");
         // So does another packet of a connection that conntrack did not know.
         let again = req("192.0.2.77");
-        b.core.report(&again, BlockResult::Refused("test"));
+        b.core.refuse(&again);
         assert!(b.core.take_owed("192.0.2.77"));
         b.block(again);
         assert!(b.core.take_owed("192.0.2.77"));
         b.stop(Duration::from_secs(2));
     }
 
-    const EST: &str = "tcp 6 431999 ESTABLISHED src=192.0.2.9 dst=192.0.2.1 [ASSURED]\n";
-
     #[test]
     fn conntrack_proof_then_block() {
-        let (c, f) = core(
-            Backend::Iptables,
-            "auto",
-            vec![
-                ("conntrack", 0, EST),
-                ("iptables -C", 1, ""),
-                ("iptables -I", 0, ""),
-            ],
-        );
+        let flow = "tcp 6 431999 ESTABLISHED src=192.0.2.9 dst=192.0.2.1 [ASSURED]\n";
+        let (c, fake) = core_asking(0, flow);
         c.execute(&[req("192.0.2.9")], &GO);
         assert!(c.is_blocked("192.0.2.9"));
-        let calls = f.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
-        assert!(calls[2].starts_with("iptables -I INPUT 1 -s 192.0.2.9"));
-    }
-
-    #[test]
-    fn no_flow_no_block() {
-        let (c, f) = core(
-            Backend::Iptables,
-            "auto",
-            vec![("conntrack", 0, ""), ("iptables", 0, "")],
-        );
-        c.execute(&[req("192.0.2.9")], &GO);
-        assert!(!c.is_blocked("192.0.2.9"));
-        assert_eq!(f.calls.lock().unwrap().len(), 1);
+        assert_eq!(fake.bans("192.0.2.9"), 1);
     }
 
     #[test]
     fn without_an_answer_from_conntrack_nothing_is_blocked() {
-        for check in ["auto", "on"] {
-            let (c, f) = core(Backend::Iptables, check, vec![("iptables", 0, "")]);
-            assert!(c.prepare(&[]).is_err(), "and ipsd does not start");
-            c.execute(&[req("192.0.2.9")], &GO);
-            assert!(!c.is_blocked("192.0.2.9"));
-            assert_eq!(c.failed.load(Ordering::Relaxed), 1);
-            let calls = f.calls.lock().unwrap();
-            assert!(calls.iter().all(|l| !l.starts_with("iptables")));
-        }
-        // It answers, with something that is no answer.
-        let answers = vec![
-            ("conntrack", 1, "Operation not permitted"),
-            ("iptables", 0, ""),
-        ];
-        let (c, _) = core(Backend::Iptables, "auto", answers);
-        assert!(c.prepare(&[]).is_err());
+        let (c, fake) = core_asking(1, "Operation not permitted");
         c.execute(&[req("192.0.2.9")], &GO);
         assert!(!c.is_blocked("192.0.2.9"));
-        assert_eq!(c.failed.load(Ordering::Relaxed), 1);
+        assert_eq!((count(&c.failed), fake.bans("192.0.2.9")), (1, 0));
     }
 
     #[test]
     fn it_does_not_start_when_its_own_tools_do_not_work() {
-        for backend in [Backend::Nftables, Backend::Ipset, Backend::Iptables] {
-            assert!(core(backend, "off", vec![]).0.prepare(&[]).is_err());
-        }
-        let (c, _) = core(Backend::Iptables, "off", vec![("iptables", 0, "")]);
-        assert!(c.prepare(&[]).is_ok());
+        let start = |ask, tools: &[_]| open(ask, 100, Arc::new(Fake::new(tools)));
+        assert!(start(false, &NFT).is_ok());
+        let why = start(true, &NFT).err().unwrap();
+        assert!(why.contains("conntrack"), "{why}");
+        let denied = ("conntrack", 1, "Operation not permitted");
+        let why = start(true, &[denied, NFT[0], NFT[1]]).err().unwrap();
+        assert!(why.contains("Operation not permitted"), "{why}");
+        assert!(start(false, &[]).is_err(), "no nft");
+        assert!(start(false, &[("nft", 1, "no")]).is_err());
+        assert!(start(false, &[("nft", 0, "no list")]).is_err());
     }
 
     #[test]
-    fn an_allowlisted_address_is_let_out_of_every_backend() {
-        let set = "Name: ips-block\nMembers:\n192.0.2.9 timeout 5\n192.0.2.10 timeout 5\n";
-        let answers = vec![
-            ("ipset list ips-block6", 1, ""),
-            ("ipset list", 0, set),
-            ("ipset", 0, ""),
-            ("iptables", 0, ""),
-        ];
-        let (c, f) = core(Backend::Ipset, "off", answers);
-        c.prepare(&["192.0.2.9/32".parse().unwrap()]).unwrap();
-        let calls = f.calls.lock().unwrap();
-        let removed: Vec<_> = calls
-            .iter()
-            .filter(|l| l.starts_with("ipset del"))
-            .collect();
-        assert_eq!(removed, ["ipset del ips-block 192.0.2.9"]);
+    fn bans_are_carried_over_but_not_those_of_the_allowlist() {
+        let left = r#"{"nftables": [{"set": {"elem": ["192.0.2.9", "203.0.113.7"]}}]}"#;
+        let fake = Arc::new(Fake::new(&[("nft -j", 0, left), ("nft", 0, "rules")]));
+        let c = open(false, 100, fake.clone()).unwrap();
+        assert!(c.is_blocked("192.0.2.9") && !c.is_blocked("203.0.113.7"));
+        assert_eq!((fake.bans("192.0.2.9"), fake.bans("203.0.113.7")), (1, 0));
+        assert_eq!(c.blocked_now(), 1);
     }
 
     #[test]
     fn a_hung_conntrack_is_waited_for_once_in_a_batch() {
-        struct Hung(AtomicUsize);
+        struct Hung(Fake, AtomicUsize);
         impl Runner for Hung {
-            fn feed(&self, _: &[String], _: &str, t: Duration) -> std::io::Result<Output> {
-                self.0.fetch_add(1, Ordering::SeqCst);
+            fn feed(&self, cmd: &[String], s: &str, t: Duration) -> std::io::Result<Output> {
+                if cmd[..2] != ["conntrack", "-G"] {
+                    return self.0.feed(cmd, s, t);
+                }
+                self.1.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(t);
                 Err(std::io::ErrorKind::TimedOut.into())
             }
         }
-        let runner = Arc::new(Hung(AtomicUsize::new(0)));
-        let logger = Arc::new(Logger::new(None, false));
-        let c = Core::new(Backend::Iptables, "on", 60, 100, runner.clone(), logger);
+        let fake = Fake::new(&[("conntrack", 0, "7"), NFT[0], NFT[1]]);
+        let hung = Arc::new(Hung(fake, AtomicUsize::new(0)));
+        let c = open(true, 100, hung.clone()).unwrap();
         c.execute(&[req("192.0.2.7"), req("192.0.2.8"), req("192.0.2.9")], &GO);
-        assert_eq!(runner.0.load(Ordering::SeqCst), 1);
-        assert_eq!(c.failed.load(Ordering::Relaxed), 3);
+        assert_eq!(hung.1.load(Ordering::SeqCst), 1);
+        assert_eq!(count(&c.failed), 3);
     }
 
     #[test]
     fn a_check_that_fails_is_counted_as_one() {
-        struct Breaks(AtomicBool);
-        impl Runner for Breaks {
-            fn feed(&self, c: &[String], _: &str, _: Duration) -> std::io::Result<Output> {
-                let list = if c[1] == "-j" {
-                    r#"{"nftables": []}"#
-                } else {
-                    "rules"
-                };
-                Ok(Output {
-                    code: self.0.load(Ordering::SeqCst) as i32,
-                    stdout: list.into(),
-                    stderr: String::new(),
-                })
-            }
-        }
-        let runner = Arc::new(Breaks(AtomicBool::new(false)));
-        let logger = Arc::new(Logger::new(None, false));
-        let c = Core::new(Backend::Nftables, "off", 60, 100, runner.clone(), logger);
-        c.prepare(&[]).unwrap();
-        runner.0.store(true, Ordering::SeqCst);
+        let (c, fake) = core();
+        fake.broken.store(true, Ordering::SeqCst);
         c.reconcile();
-        assert_eq!(c.unchecked.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            c.failed.load(Ordering::Relaxed),
-            0,
-            "no block was asked for"
-        );
+        let counted = (count(&c.unchecked), count(&c.failed));
+        assert_eq!(counted, (1, 0), "no block was asked for");
     }
 
     #[test]
     fn a_ban_that_made_room_can_be_made_again() {
-        let answers = vec![("nft -j", 0, r#"{"nftables": []}"#), ("nft", 0, "rules")];
-        let (mut c, _) = core(Backend::Nftables, "off", answers);
-        c.block_max = 1;
-        c.prepare(&[]).unwrap();
+        let c = open(false, 1, Arc::new(Fake::new(&NFT))).unwrap();
         c.execute(&[req("192.0.2.8")], &GO);
         c.execute(&[req("192.0.2.9")], &GO);
         assert!(c.is_blocked("192.0.2.9") && !c.is_blocked("192.0.2.8"));
@@ -973,7 +783,8 @@ pub mod tests {
 
     #[test]
     fn a_failed_block_is_owed_until_it_works() {
-        let (c, _) = core(Backend::Iptables, "off", vec![("iptables", 1, "")]);
+        let (c, fake) = core();
+        fake.broken.store(true, Ordering::SeqCst);
         c.execute(&[req("192.0.2.9")], &GO);
         assert!(!c.is_blocked("192.0.2.9"));
         assert!(!c.take_owed("192.0.2.9"), "not for every packet");
@@ -986,22 +797,13 @@ pub mod tests {
     }
 
     #[test]
-    fn nftables_blocks_a_batch_in_one_transaction() {
-        let (c, f) = core(Backend::Nftables, "off", vec![("nft", 0, "chain")]);
-        // `nft -j list set` answers "chain" here too, which is no list.
-        assert!(c.prepare(&[]).is_err());
-        let answers = vec![("nft -j", 0, r#"{"nftables": []}"#), ("nft", 0, "chain")];
-        let (c, f2) = core(Backend::Nftables, "off", answers);
-        drop(f);
-        c.prepare(&["203.0.113.0/24".parse().unwrap()]).unwrap();
-        f2.calls.lock().unwrap().clear();
+    fn a_batch_is_one_transaction() {
+        let (c, fake) = core();
         c.execute(&[req("192.0.2.9"), req("2001:db8::9")], &GO);
         assert!(c.is_blocked("192.0.2.9") && c.is_blocked("2001:db8::9"));
-        let calls = f2.calls.lock().unwrap();
-        assert_eq!(calls.iter().filter(|l| l.starts_with("nft -f")).count(), 1);
-        let bans = calls.last().unwrap();
-        assert!(bans.contains("ban4 { 192.0.2.9 timeout 60s"), "{calls:?}");
-        assert!(bans.contains("ban6 { 2001:db8::9 timeout 60s"));
+        let last = fake.calls().pop().unwrap();
+        assert!(last.contains("ban4 { 192.0.2.9 timeout 60s"), "{last}");
+        assert!(last.contains("ban6 { 2001:db8::9 timeout 60s"), "{last}");
     }
 
     #[test]
@@ -1016,116 +818,34 @@ pub mod tests {
 
     #[test]
     fn stopping_is_quick_and_counts_what_it_leaves() {
-        struct Slow;
+        struct Slow(Fake);
         impl Runner for Slow {
-            fn feed(&self, _: &[String], _: &str, _: Duration) -> std::io::Result<Output> {
+            fn feed(&self, cmd: &[String], s: &str, t: Duration) -> std::io::Result<Output> {
                 std::thread::sleep(Duration::from_millis(20));
-                Ok(Output::default())
+                self.0.feed(cmd, s, t)
             }
         }
-        let logger = Arc::new(Logger::new(None, false));
-        let b = Blocker::start(Core::new(
-            Backend::Iptables,
-            "auto",
-            60,
-            100,
-            Arc::new(Slow),
-            logger,
-        ));
+        let fake = Fake::new(&[("conntrack", 0, ""), NFT[0], NFT[1]]);
+        let b = Blocker::start(open(true, 100, Arc::new(Slow(fake))).unwrap());
         for i in 0..200 {
             b.block(req(&format!("198.51.100.{i}")));
         }
         let begin = Instant::now();
         b.stop(Duration::from_millis(100));
         assert!(begin.elapsed() < Duration::from_millis(500));
-        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        assert!(n(&b.core.failed) > 100);
-        assert_eq!(n(&b.core.failed) + n(&b.core.refused), 200);
-    }
-
-    #[test]
-    fn existing_rule_is_not_duplicated() {
-        let (c, f) = core(Backend::Iptables, "off", vec![("iptables -C", 0, "")]);
-        c.execute(&[req("192.0.2.9")], &GO);
-        assert!(c.is_blocked("192.0.2.9"));
-        assert!(!f.calls.lock().unwrap().iter().any(|l| l.contains(" -I ")));
-    }
-
-    #[test]
-    fn ipset_setup_runs_once_per_family() {
-        let (c, f) = core(
-            Backend::Ipset,
-            "off",
-            vec![
-                ("ipset create", 0, ""),
-                ("iptables -C", 1, ""),
-                ("ip6tables -C", 0, ""),
-                ("iptables -I", 0, ""),
-                ("ipset test", 1, ""),
-                ("ipset add", 0, ""),
-            ],
-        );
-        c.execute(&[req("192.0.2.9")], &GO);
-        c.execute(&[req("192.0.2.10")], &GO);
-        c.execute(&[req("2001:db8::9")], &GO);
-        let calls = f.calls.lock().unwrap();
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|l| l.starts_with("ipset create ips-block "))
-                .count(),
-            1
-        );
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|l| l.starts_with("ipset create ips-block6 "))
-                .count(),
-            1
-        );
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|l| l.starts_with("iptables -I"))
-                .count(),
-            1
-        );
-        assert!(
-            !calls.iter().any(|l| l.starts_with("ip6tables -I")),
-            "v6 rule existed"
-        );
-        assert_eq!(
-            calls.iter().filter(|l| l.starts_with("ipset add")).count(),
-            3
-        );
+        assert!(count(&b.core.failed) > 100);
+        assert_eq!(count(&b.core.failed) + count(&b.core.refused), 200);
     }
 
     #[test]
     fn queue_skips_what_is_already_blocked() {
-        let fake = Arc::new(Fake {
-            calls: Mutex::new(vec![]),
-            answers: vec![("iptables -C", 1, ""), ("iptables -I", 0, "")],
-        });
-        let b = Blocker::start(Core::new(
-            Backend::Iptables,
-            "off",
-            60,
-            100,
-            fake.clone(),
-            Arc::new(Logger::new(None, false)),
-        ));
+        let (c, fake) = core();
+        let b = Blocker::start(c);
         b.block(req("192.0.2.9"));
         assert!(b.flush(Duration::from_secs(2)));
+        let before = fake.calls().len();
         b.block(req("192.0.2.9"));
         b.stop(Duration::from_secs(2));
-        assert_eq!(
-            fake.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|l| l.contains(" -I "))
-                .count(),
-            1
-        );
+        assert_eq!((fake.calls().len(), fake.bans("192.0.2.9")), (before, 1));
     }
 }

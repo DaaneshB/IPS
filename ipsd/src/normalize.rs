@@ -1,11 +1,8 @@
-//! Payload normalisation, kept identical to the Python sensor's
-//! `normalize_payload`: percent-decode once (with `+` as space, like
-//! `urllib.parse.unquote_plus`) and search the raw and decoded forms joined
+//! Payload normalisation: percent-decode once (with `+` as space) and search the raw and decoded forms joined
 //! by a newline. Once, never recursively -- `%2525` must not become `%`,
 //! or the matcher inspects a string the client never sent.
 //!
-//! Case folding is separate ([`fold`]) because the Python matcher folds after
-//! normalising, and the order matters for parity.
+//! Case folding ([`fold`]) is separate and comes after.
 
 use percent_encoding::percent_decode_str;
 
@@ -22,15 +19,15 @@ pub fn normalize_payload(text: &str) -> String {
     format!("{text}\n{decoded}")
 }
 
-/// `urllib.parse.unquote_plus`: percent escapes become bytes, decoded as
-/// UTF-8 with errors="replace". from_utf8_lossy replaces each maximal invalid
-/// subsequence with U+FFFD, as CPython's decoder does.
+/// Percent escapes become bytes, read as UTF-8; what is not valid becomes
+/// U+FFFD.
 pub fn unquoted(text: &str) -> String {
     let plus = text.replace('+', " ");
     percent_decode_str(&plus).decode_utf8_lossy().into_owned()
 }
 
-/// Unicode full case folding: Python's `str.casefold()`.
+/// Unicode full case folding. More than lower case: a long s is an s, so
+/// "union ſelect" does not slip through.
 pub fn fold(text: &str) -> String {
     // ASCII folds to lower case and to nothing else, so only the runs that
     // are not ASCII go through the Unicode table.
@@ -53,8 +50,7 @@ pub fn fold(text: &str) -> String {
     out
 }
 
-/// Bytes off the wire to text the way the Python sensor does it:
-/// `bytes.decode("utf-8", errors="ignore")`. Invalid sequences are dropped,
+/// Bytes off the wire to text. Invalid UTF-8 sequences are dropped,
 /// not replaced -- which matters, because dropping a byte can join the two
 /// halves of a keyword ("uni\xffon" reads as "union").
 pub fn decode_ignore(mut bytes: &[u8]) -> String {
@@ -97,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_utf8_escape_is_replaced_like_python() {
+    fn invalid_utf8_escape_is_replaced() {
         assert_eq!(normalize_payload("%ff"), "%ff\n\u{fffd}");
     }
 

@@ -97,12 +97,12 @@ fn forwards_v6() -> bool {
             .is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| on(e.path().join("force_forwarding")))))
 }
 
-#[cfg(not(all(target_os = "linux", feature = "live")))]
+#[cfg(not(feature = "live"))]
 fn own_addresses() -> Vec<IpAddr> {
     Vec::new()
 }
 
-#[cfg(all(target_os = "linux", feature = "live"))]
+#[cfg(feature = "live")]
 fn own_addresses() -> Vec<IpAddr> {
     let mut out = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -140,7 +140,7 @@ fn own_addresses() -> Vec<IpAddr> {
 /// `inbound` cannot be known and refuses them all. Returns from when on no
 /// SYN-ACK that arrives is seen, or None if the kernel refused the filter (it
 /// takes 4,096 steps): the one libpcap set then stays.
-#[cfg(all(target_os = "linux", feature = "live"))]
+#[cfg(feature = "live")]
 pub fn attach(cap: &pcap::Capture<pcap::Active>, filter: &str) -> Option<Duration> {
     use std::os::fd::AsRawFd;
     let program = cap.compile(filter, true).ok()?;

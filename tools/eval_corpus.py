@@ -8,14 +8,13 @@ An *item* is one TCP connection carrying one payload: handshake, one or more
 data segments, FIN. Items are told apart by (src_ip, src_port), so the scorer
 can tie any event a sensor emits back to the item and its label without the
 sensor knowing anything about the corpus. That is the whole interface:
-pcap in, events out. The Python sensor and a future Rust one are scored the
-same way.
+pcap in, events out.
 
-Inputs come from the SIEM repository checked out beside this one (rule test
-vectors and the benign corpora) and from this repository (rules.json, the
-traffic simulator's benign payloads). Their SHA-256s go into the manifest, so
-a changed input is visible, and the pcaps are byte-for-byte reproducible:
-fixed timestamps, fixed MACs, fixed sequence numbers.
+Inputs come from the SIEM repository this one is checked out in (rule
+test vectors and the benign corpora) and from rules.json here. Their SHA-256s go
+into the manifest, so a changed input is visible, and the pcaps are
+byte-for-byte reproducible: fixed timestamps, fixed MACs, fixed sequence
+numbers.
 
 Addresses: RFC 5737 only. The access logs already use them; everything else
 draws from the same three documentation blocks.
@@ -58,11 +57,27 @@ SOURCES = {
                       "(its generator says it is not a true holdout).",
     "benign-vectors": "The negative test vectors from the Sigma rules, sent verbatim to a port "
                       "their rule covers. Synthetic.",
-    "benign-simulator": "The traffic simulator's 8 benign payloads (HTTP, SSH, SMTP, FTP). Synthetic.",
+    "benign-protocols": "BENIGN_PAYLOADS in tools/eval_corpus.py: HTTP, SSH, SMTP and FTP. "
+                        "Synthetic; written by hand.",
 }
 
 ATTACK_CORPORA = ("attack-vectors", "evasion", "rule-coverage")
-BENIGN_CORPORA = ("benign-regression", "benign-holdout", "benign-vectors", "benign-simulator")
+BENIGN_CORPORA = ("benign-regression", "benign-holdout", "benign-vectors", "benign-protocols")
+
+#: Ordinary first messages: (port, payload).
+BENIGN_PAYLOADS = [
+    (80, "GET /index.html HTTP/1.1\r\nHost: shop.example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n"),
+    (80, "GET /api/v1/products?page=2 HTTP/1.1\r\nHost: shop.example.com\r\n"
+         "Accept: application/json\r\n\r\n"),
+    (80, "POST /login HTTP/1.1\r\nHost: shop.example.com\r\n"
+         "Content-Type: application/x-www-form-urlencoded\r\n\r\nuser=alice&pass=hunter2"),
+    (22, "SSH-2.0-OpenSSH_9.6\r\n"),
+    (25, "EHLO mail.example.com\r\n"),
+    (21, "USER anonymous\r\n"),
+    (80, "GET /static/logo.png HTTP/1.1\r\nHost: shop.example.com\r\n\r\n"),
+    (80, "POST /api/v1/cart HTTP/1.1\r\nHost: shop.example.com\r\n"
+         'Content-Type: application/json\r\n\r\n{"item": 42, "qty": 1}'),
+]
 
 
 @dataclass
@@ -161,17 +176,10 @@ def items_from_rules(rules: list[dict]) -> list[Item]:
     return out
 
 
-def items_from_simulator(payloads: list[str]) -> list[Item]:
-    def port(p: str) -> int:
-        if p.startswith("SSH-"):
-            return 22
-        if p.startswith("EHLO"):
-            return 25
-        if p.startswith("USER"):
-            return 21
-        return 80
-    return [Item(corpus="benign-simulator", label="benign", payload=p, dst_port=port(p),
-                 source_id=f"BENIGN_PAYLOADS[{i}]") for i, p in enumerate(payloads)]
+def items_from_protocols() -> list[Item]:
+    return [Item(corpus="benign-protocols", label="benign", payload=payload, dst_port=port,
+                 source_id=f"BENIGN_PAYLOADS[{i}]")
+            for i, (port, payload) in enumerate(BENIGN_PAYLOADS)]
 
 
 # --- Evasion variants --------------------------------------------------------
@@ -323,7 +331,6 @@ def input_paths(siem_root: Path, ips_root: Path) -> dict[str, Path]:
         "samples/benign.log": siem_root / "samples" / "benign.log",
         "samples/benign-holdout.log": siem_root / "samples" / "benign-holdout.log",
         "IPS/Configurations/rules.json": ips_root / "Configurations" / "rules.json",
-        "IPS/tools/traffic_simulator.py": ips_root / "tools" / "traffic_simulator.py",
     }
 
 
@@ -343,7 +350,6 @@ def build(siem_root: Path, ips_root: Path, out_dir: Path) -> dict:
     for r in rules:
         if r.get("rule_id"):
             ports_by_rule.setdefault(r["rule_id"], sorted(set(r["ports"])))
-    from tools.traffic_simulator import BENIGN_PAYLOADS
 
     def log_lines(key):
         return paths[key].read_text(encoding="utf-8").splitlines()
@@ -357,12 +363,12 @@ def build(siem_root: Path, ips_root: Path, out_dir: Path) -> dict:
         "benign-holdout": items_from_access_log(log_lines("samples/benign-holdout.log"), "benign-holdout"),
         "benign-vectors": items_from_vectors(vectors, "negative", "benign-vectors", "benign",
                                              ports_by_rule),
-        "benign-simulator": items_from_simulator(list(BENIGN_PAYLOADS)),
+        "benign-protocols": items_from_protocols(),
     }
 
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = {
-        "note": "Generated by `ips-eval build`. Pcaps are reproducible byte for byte; "
+        "note": "Generated by `ips-eval baseline`. Pcaps are reproducible byte for byte; "
                 "`ips-eval build --check` rebuilds and compares.",
         "inputs": {k: text_sha256(p) for k, p in paths.items()},
         "corpora": {},

@@ -145,8 +145,8 @@ pub fn hash(bytes: &[u8]) -> String {
 }
 
 /// What `ipsd status` prints, and its exit code: 0 working, 1 working but
-/// losing packets, log lines, alerts or blocks, 2 stopped, silent or never started. Only 2
-/// is a reason to restart it.
+/// losing packets, log lines, alerts or blocks or unable to check the
+/// firewall, 2 stopped, silent or never started. Only 2 is a reason to restart it.
 pub fn status(path: &Path, now_ms: i64) -> (String, u8) {
     let health = match read(path) {
         Ok(h) => h,

@@ -1,4 +1,4 @@
-//! `post_detection.log_event`: one line to the console and the event log.
+//! One line to the console and the event log.
 //! A failed write never takes a worker down; the console line still goes
 //! out, and the failure is reported on the console.
 //!

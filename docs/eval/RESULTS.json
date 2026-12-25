@@ -8,20 +8,20 @@
       62,
       1800
     ],
+    "benign-protocols": [
+      0,
+      8
+    ],
     "benign-regression": [
       0,
       2000
-    ],
-    "benign-simulator": [
-      0,
-      8
     ],
     "benign-vectors": [
       0,
       71
     ],
     "evasion": [
-      232,
+      275,
       315
     ],
     "evasion/double-encoded": [
@@ -37,7 +37,7 @@
       63
     ],
     "evasion/split-segments": [
-      19,
+      62,
       63
     ],
     "evasion/upper-case": [
@@ -49,5 +49,5 @@
       302
     ]
   },
-  "label": "ipsd steps 0 to 2 (2026-12-23)"
+  "label": "ipsd alone, following connections (2026-12-24)"
 }

@@ -1,7 +1,7 @@
-//! What the sensor writes when a packet matches, in the Python sensor's
-//! shapes: the ALERT line of ips_events.log (`post_detection.log_event`),
-//! the NDJSON detection the SIEM collector reads (`siem._deliver`), and the
-//! per-payload event `ips-eval` scores.
+//! What the sensor writes when a packet matches: the ALERT line of
+//! ips_events.log, the NDJSON detection the SIEM collector reads, and the
+//! per-payload event `ips-eval` scores. The SIEM parses the first two, so
+//! their shape is a contract with it.
 
 use crate::rules::Rule;
 use serde::Serialize;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 /// The SIEM payload cap: attacker-controlled, so bounded before it is sent.
 pub const MAX_SIEM_PAYLOAD_CHARS: usize = 2048;
 
-/// `log_event`'s line. `timestamp` is `%Y-%m-%d %H:%M:%S.mmm`; it is a
+/// One line of ips_events.log. `timestamp` is `%Y-%m-%d %H:%M:%S.mmm`; it is a
 /// parameter so tests (and replay, which stamps lines with the capture
 /// time) can fix it.
 pub fn log_line(
@@ -23,7 +23,6 @@ pub fn log_line(
     response_time_s: Option<f64>,
 ) -> String {
     let mut line = format!("[{timestamp}] [{event_type}] {message}");
-    // Python tests truthiness: an empty string or port 0 is left out.
     if let Some(ip) = src_ip.filter(|s| !s.is_empty()) {
         line.push_str(&format!(" | SRC_IP: {ip}"));
     }
@@ -122,7 +121,6 @@ pub fn siem_message(
     });
     let obj = message.as_object_mut().expect("object literal");
     if let Some(p) = payload {
-        // Python slices by code point, not byte.
         let capped: String = p.chars().take(MAX_SIEM_PAYLOAD_CHARS).collect();
         obj.insert("payload".into(), Value::String(capped));
     }
@@ -136,7 +134,7 @@ pub fn siem_message(
     message
 }
 
-/// One inspected payload, as `ips-eval` records it (`run_python`).
+/// One inspected payload, as `ipsd replay --events` writes it and `ips-eval` scores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EvalEvent {
     pub blockable: bool,
@@ -162,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn alert_line_matches_python() {
+    fn alert_line_is_what_the_siem_parses() {
         let (a, b, c) = (rule("SQL Injection"), rule("XSS"), rule("Scanner"));
         let line = alert_line(
             "2026-12-14 10:00:00.123",
@@ -177,6 +175,13 @@ mod tests {
              192.0.2.9:80 in 0.42ms | SRC_IP: 192.0.2.9 | ATTACK: SQL Injection | PORT: 80 | \
              RESPONSE_TIME: 0.42ms"
         );
+    }
+
+    #[test]
+    fn siem_message_names_the_other_rules() {
+        let m = siem_message(&[&rule("A"), &rule("B")], "192.0.2.9", 80, None, true, None);
+        assert_eq!(m["also_matched"], serde_json::json!(["B"]));
+        assert_eq!(m["blocked"], true);
     }
 
     #[test]

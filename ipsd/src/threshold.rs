@@ -1,11 +1,7 @@
 //! Sliding-window block threshold per source address, with bounded state.
-//! A port of `Handling.metrics.ThresholdTracker`, including its eviction
-//! order, so a spoofed-source spray costs the Rust sensor the same bounded
-//! memory and the same detection behaviour as the Python one.
 //!
-//! Why each piece exists is written up at length in the Python class; the
-//! short version: source addresses come off the wire, so the map is capped;
-//! eviction sweeps down to 90% of the cap so the hot path stays O(1)
+//! Source addresses come off the wire, and a sprayer makes up as many as it
+//! likes, so the map is capped; eviction sweeps down to 90% of the cap so the hot path stays O(1)
 //! amortised; singletons (what a sprayer produces) are evicted before
 //! addresses with several hits (what an attacker produces).
 //!
@@ -26,7 +22,7 @@ struct Entry {
 
 struct State {
     entries: HashMap<String, Entry>,
-    /// seen -> address, oldest first: the OrderedDict of the Python version.
+    /// seen -> address, oldest first.
     order: BTreeMap<u64, String>,
     clock: u64,
     evictions: u64,

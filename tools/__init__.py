@@ -1,2 +1,1 @@
-"""tools package. Present so the IPS imports the same way however it is
-launched -- see pyproject.toml."""
+"""Helpers around ipsd. Run them from the repository root: `python -m tools.<name>`."""

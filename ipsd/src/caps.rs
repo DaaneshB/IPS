@@ -1,6 +1,7 @@
-//! Hand ipsd's network capabilities on to the firewall tools it runs.
+//! Hand CAP_NET_ADMIN on to the firewall tools, and give up what is not
+//! needed.
 //!
-//! ipsd runs `nft`, `conntrack` and the like as child processes. An
+//! ipsd runs `nft` and `conntrack` as child processes. An
 //! unprivileged process that holds CAP_NET_ADMIN only as a *file*
 //! capability (`setcap cap_net_admin,cap_net_raw+eip ipsd`, which is how
 //! the container image grants them) loses it across exec, so every block

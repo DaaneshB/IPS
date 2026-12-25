@@ -9,8 +9,8 @@ __pycache__/
 # docs/eval/MANIFEST.json, reproducible, so not committed.
 /eval-out/
 
-# Rust build output. ipsd/Cargo.lock is committed: ipsd is a binary, and
-# the lock file pins what the parity tests were run against.
+# Rust build output. ipsd/Cargo.lock is committed: ipsd is a program, and
+# the lock file pins what was tested.
 /ipsd/target/
 *.log
 *.log.health*

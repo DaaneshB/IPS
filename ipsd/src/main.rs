@@ -1,34 +1,40 @@
-//! ipsd: the Rust IPS sensor.
+//! ipsd: the intrusion prevention sensor.
 //!
 //! Commands:
 //!
-//!   ipsd run [--rules FILE] [--seconds N]          (feature `live`)
+//!   ipsd run [--rules FILE] [--seconds N]          (feature `live`, Linux)
 //!       Capture on IPS_INTERFACE (default: loopback), inspect, alert and --
-//!       with IPS_MODE=block -- block. Same settings, same log lines, same
-//!       SIEM messages and the same refusals as the Python sensor.
+//!       with IPS_MODE=block -- block. The settings are in config.rs.
 //!
 //!   ipsd list
 //!   ipsd unblock ADDRESS... | --all [--dry-run]
-//!       Show or remove the firewall rules this IPS installed (only those:
-//!       they carry the "IPS Block" comment or rule name, or are in a set or
-//!       table of ipsd's own).
+//!       Show or lift the bans this IPS made. See bans.rs.
 //!
 //!   ipsd status [--file FILE]
 //!       What the running sensor last reported. Exit code 0 working, 1 working
-//!       but lost packets, log lines or blocks, or could not check the
+//!       but lost packets, log lines, alerts or blocks, or could not check the
 //!       firewall, 2 stopped or silent for three minutes.
 //!
 //!   ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]
-//!              [--no-reassembly]
 //!       Run every packet of a capture through extraction and matching,
 //!       following connections as `run` does, and write what it found. Configuration is
 //!       read from the same IPS_* variables. Replay never blocks: the
-//!       `blocked` field of every SIEM message is false. --no-reassembly
-//!       looks at each packet alone, as the Python sensor does.
+//!       `blocked` field of every SIEM message is false.
+//!
+//!   ipsd match [--rules FILE]
+//!       Which rules a payload trips. One JSON object a line on stdin,
+//!       {"payload": "GET /...", "port": 80}; for each, one line on stdout,
+//!       [{"name": ..., "pattern": ...}, ...], in the order an alert names
+//!       them. The SIEM's and labctl's tests ask this way.
+//!
+//!   ipsd demo --pcap FILE [--rules FILE] [--rate N] [--seconds N]
+//!       Play a capture into IPS_LOG_FILE, over and over, as if its packets
+//!       were arriving now: N a second (default 8), for N seconds (default
+//!       until Ctrl+C). See demo.rs.
 //!
 //!   ipsd config --dump [--rules FILE]
 //!       Print the configuration the environment produces, as JSON, or
-//!       {"error": ...} with the Python sensor's refusal text.
+//!       {"error": ...} with the reason it is refused.
 //!
 //! The rules file defaults to Configurations/rules.json under the current
 //! directory (run from IPS/).
@@ -37,7 +43,6 @@ use anyhow::{bail, Context, Result};
 use chrono::{Local, TimeZone};
 use ips_core::config::Config;
 use ips_core::events::{alert_line, siem_message, EvalEvent};
-use ips_core::firewall::{self, Backend, SystemRunner};
 use ips_core::flows::{Handshakes, CAPS};
 use ips_core::health;
 use ips_core::inspect::Inspector;
@@ -47,14 +52,14 @@ use ips_core::rules::Rule;
 use ips_core::stats::Stats;
 use pcap_file::pcap::PcapReader;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE] [--no-reassembly]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
+pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]\n       ipsd match [--rules FILE]\n       ipsd demo --pcap FILE [--rules FILE] [--rate N] [--seconds N]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
 
 pub(crate) fn parse_flags(
     args: &[String],
@@ -109,6 +114,39 @@ fn config_dump(args: &[String]) -> Result<ExitCode> {
     }
 }
 
+/// `ipsd match`: see the top of this file.
+fn match_payloads(args: &[String]) -> Result<ExitCode> {
+    #[derive(serde::Deserialize)]
+    struct Question {
+        payload: String,
+        port: u16,
+    }
+    let flags = parse_flags(args, &["--rules"], &[])?;
+    let cfg = Config::from_env(&env, &rules_path(&flags))?;
+    let matcher = Matcher::new(cfg.rules, cfg.decode_payloads)?;
+    let mut out = std::io::stdout().lock();
+    for (n, line) in std::io::stdin().lock().lines().enumerate() {
+        let q: Question = serde_json::from_str(&line?)
+            .with_context(|| format!("line {}: not a payload and a port", n + 1))?;
+        let found: Vec<_> = (matcher.find_all(&q.payload, q.port).iter())
+            .map(|r| json!({"name": r.name, "pattern": r.pattern}))
+            .collect();
+        writeln!(out, "{}", json!(found))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn open_pcap(path: &str) -> Result<(PcapReader<BufReader<File>>, Link)> {
+    let file = File::open(path).with_context(|| format!("cannot read {path}"))?;
+    let reader = PcapReader::new(BufReader::new(file))
+        .with_context(|| format!("{path} is not a classic pcap file (pcapng is not read yet)"))?;
+    let dlt = reader.header().datalink;
+    let Some(link) = Link::from_linktype(u32::from(dlt) as i32) else {
+        bail!("{path}: link type {dlt:?} is not supported (Ethernet, raw IP, loopback/NULL, Linux cooked)");
+    };
+    Ok((reader, link))
+}
+
 fn open_out(path: Option<&String>) -> Result<Option<Box<dyn Write>>> {
     Ok(match path.map(String::as_str) {
         None => None,
@@ -119,7 +157,7 @@ fn open_out(path: Option<&String>) -> Result<Option<Box<dyn Write>>> {
     })
 }
 
-/// `%Y-%m-%d %H:%M:%S.mmm` in local time, the Python line's format. Replay
+/// `%Y-%m-%d %H:%M:%S.mmm` in local time. Replay
 /// stamps a line with the packet's capture time, not the wall clock, so the
 /// same pcap gives the same log.
 fn stamp(ts: Duration) -> String {
@@ -136,7 +174,7 @@ fn replay(args: &[String]) -> Result<ExitCode> {
     let flags = parse_flags(
         args,
         &["--pcap", "--rules", "--events", "--log", "--ndjson"],
-        &["--no-reassembly"],
+        &[],
     )?;
     let pcap = flags
         .get("--pcap")
@@ -144,13 +182,7 @@ fn replay(args: &[String]) -> Result<ExitCode> {
     let cfg = Config::from_env(&env, &rules_path(&flags))?;
     let matcher = Matcher::new(cfg.rules.clone(), cfg.decode_payloads)?;
 
-    let file = File::open(pcap).with_context(|| format!("cannot read {pcap}"))?;
-    let mut reader = PcapReader::new(BufReader::new(file))
-        .with_context(|| format!("{pcap} is not a classic pcap file (pcapng is not read yet)"))?;
-    let dlt = reader.header().datalink;
-    let Some(link) = Link::from_linktype(u32::from(dlt) as i32) else {
-        bail!("{pcap}: link type {dlt:?} is not supported (Ethernet, raw IP, loopback/NULL, Linux cooked)");
-    };
+    let (mut reader, link) = open_pcap(pcap)?;
 
     let mut events = open_out(flags.get("--events"))?;
     let mut log = open_out(flags.get("--log"))?;
@@ -189,7 +221,6 @@ fn replay(args: &[String]) -> Result<ExitCode> {
         Ok(())
     };
 
-    let alone = flags.contains_key("--no-reassembly");
     let (mut shakes, mut insp) = (Handshakes::default(), Inspector::new(&matcher, CAPS));
     let (stats, zero) = (Stats::default(), Instant::now());
     let (mut first, mut last) = (None, Duration::ZERO);
@@ -201,15 +232,12 @@ fn replay(args: &[String]) -> Result<ExitCode> {
         // The capture's own clock, so that idle connections end as they did.
         let now = zero + last.saturating_sub(*first.get_or_insert(last));
         let t = Instant::now();
-        let Ok(mut p) = parse(&packet.data, link) else {
+        let Ok(p) = parse(&packet.data, link) else {
             busy += t.elapsed();
             continue;
         };
         // Which host sent a frame is not known here, and nothing is blocked.
-        let opening = shakes.note(&p, false).filter(|_| !alone);
-        if alone {
-            p.tcp = None;
-        }
+        let opening = shakes.note(&p, false);
         let m = Instant::now();
         let mut finished = Vec::new();
         while insp.expire(now, &stats) {
@@ -267,110 +295,9 @@ fn status(args: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::from(code))
 }
 
-fn backend_from_env() -> Backend {
-    Backend::from_config(
-        &env("IPS_FIREWALL")
-            .unwrap_or_else(|| "ipset".into())
-            .trim()
-            .to_lowercase(),
-    )
-}
-
-/// Read every backend. None, after saying why: nothing could be read.
-fn read_blocked(b: Backend) -> Option<firewall::Listing> {
-    match firewall::list_blocked(b, &SystemRunner) {
-        Ok(list) => {
-            for u in &list.unread {
-                eprintln!("warning: there may be more blocks; could not read {u}");
-            }
-            Some(list)
-        }
-        Err(e) => {
-            eprintln!("error: {e}\n  reading firewall rules may need elevated privileges");
-            None
-        }
-    }
-}
-
-fn list() -> Result<ExitCode> {
-    let Some(list) = read_blocked(backend_from_env()) else {
-        return Ok(ExitCode::from(2));
-    };
-    if !list.found.is_empty() {
-        println!("{} address(es) blocked by this IPS:", list.found.len());
-        list.found.iter().for_each(|a| println!("  {a}"));
-    } else if list.unread.is_empty() {
-        println!("nothing blocked by this IPS");
-    }
-    Ok(ExitCode::from(if list.unread.is_empty() { 0 } else { 1 }))
-}
-
-fn unblock(args: &[String]) -> Result<ExitCode> {
-    let all = args.iter().any(|a| a == "--all");
-    let dry = args.iter().any(|a| a == "--dry-run");
-    let named: Vec<String> = args
-        .iter()
-        .filter(|a| !a.starts_with("--"))
-        .cloned()
-        .collect();
-    if let Some(bad) = args
-        .iter()
-        .find(|a| a.starts_with("--") && *a != "--all" && *a != "--dry-run")
-    {
-        bail!("unknown argument {bad:?}\n{USAGE}");
-    }
-    if !all && named.is_empty() {
-        bail!("give an address or --all\n{USAGE}");
-    }
-    let b = backend_from_env();
-    let mut targets = named;
-    let mut failed = 0;
-    if all {
-        let Some(list) = read_blocked(b) else {
-            return Ok(ExitCode::from(2));
-        };
-        targets = list.found;
-        failed = list.unread.len();
-    }
-    if targets.is_empty() && failed == 0 {
-        println!("nothing to unblock");
-        return Ok(ExitCode::SUCCESS);
-    }
-    if dry {
-        for a in &targets {
-            for cmd in firewall::unblock_commands(b, a) {
-                println!("  {}", cmd.join(" "));
-            }
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    if all && b != Backend::Netsh {
-        firewall::empty_sets(&SystemRunner);
-        // The rest are rules, removed one by one. An address may have both.
-        if let Ok(rest) = firewall::list_blocked(b, &SystemRunner) {
-            let left: HashSet<&str> = rest.found.iter().map(|a| firewall::host(a)).collect();
-            for a in targets.iter().filter(|a| !left.contains(firewall::host(a))) {
-                println!("  unblocked {a}");
-            }
-            targets = rest.found;
-        }
-    }
-    for a in &targets {
-        match firewall::unblock(b, a, &SystemRunner) {
-            Ok(true) => println!("  unblocked {a}"),
-            Ok(false) => println!("  no rule for {a}"),
-            Err(e) => {
-                failed += 1;
-                eprintln!("  failed to remove the rule for {e}");
-            }
-        }
-    }
-    Ok(ExitCode::from(if failed > 0 { 1 } else { 0 }))
-}
-
 #[cfg(not(feature = "live"))]
 fn run(_args: &[String]) -> Result<ExitCode> {
-    bail!("this ipsd was built without live capture; rebuild with: cargo build --release --features live")
+    bail!("this ipsd was built without live capture; on Linux, rebuild with: cargo build --release --features live")
 }
 
 #[cfg(feature = "live")]
@@ -378,22 +305,26 @@ fn run(args: &[String]) -> Result<ExitCode> {
     live::run(args)
 }
 
+mod bans;
+mod demo;
 #[cfg(feature = "live")]
 mod live;
 
 fn main() -> ExitCode {
     // Before anything runs a firewall tool (`run`, `list`, `unblock`): pass
     // the capabilities this process holds on to its children. See caps.rs.
-    #[cfg(all(feature = "live", target_os = "linux"))]
+    #[cfg(feature = "live")]
     ips_core::caps::raise_ambient(&[ips_core::caps::CAP_NET_ADMIN, ips_core::caps::CAP_NET_RAW]);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("replay") => replay(&args[1..]),
+        Some("match") => match_payloads(&args[1..]),
+        Some("demo") => demo::run(&args[1..]),
         Some("config") => config_dump(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("status") => status(&args[1..]),
-        Some("list") => list(),
-        Some("unblock") => unblock(&args[1..]),
+        Some("list") => bans::list(&args[1..]),
+        Some("unblock") => bans::unblock(&args[1..]),
         Some("--version") => {
             let live = if cfg!(feature = "live") {
                 "live capture"
