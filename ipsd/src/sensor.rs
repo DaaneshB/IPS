@@ -1,6 +1,5 @@
 //! One inspected packet, start to finish: match (`inspect`), ALERT line, allowlist,
-//! block decision, SIEM message. A port of `sniffer._process_packet`, with
-//! the same rules:
+//! block decision, SIEM message. The rules:
 //!
 //! * every matching rule is reported, but a packet is one event: one ALERT
 //!   line, one SIEM detection, one tick of the threshold;
@@ -288,6 +287,19 @@ mod tests {
             .iter()
             .filter(|l| l.contains(" -I "))
             .count()
+    }
+
+    #[test]
+    fn a_packet_that_trips_several_rules_counts_once() {
+        let (s, _) = sensor(&[("IPS_MODE", "block")], FW());
+        let both = pkt(
+            "203.0.113.9",
+            "GET /?q=1 union select 1&r=<script> HTTP/1.1",
+            true,
+        );
+        for i in 1..=5 {
+            assert_eq!(s.process(&both).blocked, i == 5, "detection {i}");
+        }
     }
 
     #[test]

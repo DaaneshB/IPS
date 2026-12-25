@@ -1,4 +1,4 @@
-# Its hash is recorded in ipsd/tests/vectors.json, so the bytes must not
-# change on Windows.
+# Its hash is in ipsd's health line and in docs/eval/MANIFEST.json, so the
+# bytes must not change on Windows.
 Configurations/rules.json text eol=lf
 *.pcap binary

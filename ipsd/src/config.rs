@@ -1,16 +1,13 @@
-//! The `IPS_*` environment variables, read with the Python sensor's
-//! defaults, validation and error texts (Configurations/config.py), in the
-//! same order -- so the first complaint about a bad environment is the same
-//! complaint from either sensor. `ipsd config --dump` prints the result as
-//! JSON; tests/test_rust_parity.py compares it with Python's for a table of
-//! environments.
+//! The `IPS_*` environment variables: defaults, validation, and refusals
+//! that name the setting. A setting that cannot be right stops ipsd, because
+//! guessing would protect something other than what was asked.
+//! `ipsd config --dump` prints the result as JSON.
 
-use crate::pyfmt::{parse_float, parse_int, repr, repr_tuple};
 use crate::rules::{self, Rule};
 use ipnet::{IpNet, Ipv4Net};
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 /// Lookup for one environment variable. A closure rather than std::env so
@@ -56,11 +53,7 @@ fn choice(env: Env, name: &str, default: &str, choices: &[&str]) -> anyhow::Resu
         .trim()
         .to_lowercase();
     if !choices.contains(&value.as_str()) {
-        anyhow::bail!(
-            "{name}={} is not one of {}",
-            repr(&value),
-            repr_tuple(choices)
-        );
+        anyhow::bail!("{name}={value:?} is not one of {}", choices.join(", "));
     }
     Ok(value)
 }
@@ -70,8 +63,8 @@ const MAX_BLOCK_TIMEOUT: i64 = 2_147_483;
 
 fn env_int(env: Env, name: &str, default: i64, minimum: i64) -> anyhow::Result<i64> {
     let raw = env(name).unwrap_or_else(|| default.to_string());
-    let value = parse_int(&raw)
-        .ok_or_else(|| anyhow::anyhow!("{name}={} is not an integer", repr(&raw)))?;
+    let value: i64 = (raw.trim().parse())
+        .map_err(|_| anyhow::anyhow!("{name}={raw:?} is not a whole number"))?;
     if value < minimum {
         anyhow::bail!("{name}={value} must be at least {minimum}");
     }
@@ -80,10 +73,10 @@ fn env_int(env: Env, name: &str, default: i64, minimum: i64) -> anyhow::Result<i
 
 fn env_seconds(env: Env, name: &str, default: &str) -> anyhow::Result<f64> {
     let raw = env(name).unwrap_or_else(|| default.to_string());
-    let value = parse_float(&raw)
-        .ok_or_else(|| anyhow::anyhow!("{name}={} is not a number", repr(&raw)))?;
+    let value: f64 =
+        (raw.trim().parse()).map_err(|_| anyhow::anyhow!("{name}={raw:?} is not a number"))?;
     if !value.is_finite() || value < 0.0 {
-        anyhow::bail!("{name}={} must be a finite number >= 0", repr(&raw));
+        anyhow::bail!("{name}={raw:?} must be a finite number >= 0");
     }
     Ok(value)
 }
@@ -99,31 +92,21 @@ fn unmapped(net: IpNet) -> IpNet {
     net
 }
 
-/// `ipaddress.ip_network(entry, strict=False)`, including the
-/// address/netmask and address/hostmask forms Python accepts.
+/// An address, or a network as `/24` or `/255.255.255.0`. Bits outside the
+/// mask are ignored: 192.0.2.7/24 is 192.0.2.0/24.
 pub fn parse_network(entry: &str) -> Option<IpNet> {
-    if let Ok(net) = entry.parse::<IpNet>() {
-        return Some(net.trunc());
-    }
     if let Ok(addr) = entry.parse::<IpAddr>() {
-        return Some(IpNet::from(addr));
+        return Some(addr.into());
     }
-    let (addr, mask) = entry.split_once('/')?;
-    let addr: Ipv4Addr = addr.parse().ok()?;
-    let mask: Ipv4Addr = mask.parse().ok()?;
-    let bits = u32::from(mask);
-    let prefix = if bits.leading_ones() + bits.trailing_zeros() == 32 {
-        bits.leading_ones()
-    } else if bits.leading_zeros() + bits.trailing_ones() == 32 {
-        bits.leading_zeros() // a hostmask, e.g. 0.0.0.255
-    } else {
-        return None;
-    };
-    Some(IpNet::V4(Ipv4Net::new(addr, prefix as u8).ok()?.trunc()))
+    let net = entry.parse::<IpNet>().ok().or_else(|| {
+        let (addr, mask) = entry.split_once('/')?;
+        let (addr, mask) = (addr.parse().ok()?, mask.parse().ok()?);
+        Some(Ipv4Net::with_netmask(addr, mask).ok()?.into())
+    })?;
+    Some(net.trunc())
 }
 
-/// `os.path.abspath`: absolute and lexically normalised, without touching
-/// the filesystem.
+/// Absolute, with `.` and `..` worked out, without touching the filesystem.
 fn abspath(p: &str) -> String {
     let path = Path::new(p);
     let joined = if path.is_absolute() {
@@ -145,7 +128,6 @@ fn abspath(p: &str) -> String {
 }
 
 impl Config {
-    /// Read everything, in the Python module's order.
     pub fn from_env(env: Env, rules_path: &Path) -> anyhow::Result<Config> {
         let interface_override = env("IPS_INTERFACE").filter(|s| !s.is_empty());
         let log_file = abspath(&env("IPS_LOG_FILE").unwrap_or_else(|| "ips_events.log".into()));
@@ -156,9 +138,8 @@ impl Config {
             .to_lowercase();
         if mode != "block" && mode != "alert" {
             anyhow::bail!(
-                "IPS_MODE={} is not one of ('block', 'alert'). Refusing to start rather than \
-                 guessing which response you meant.",
-                repr(&mode)
+                "IPS_MODE={mode:?} is not one of block, alert. Refusing to start rather than \
+                 guessing which response you meant."
             );
         }
         let confirm_block = matches!(
@@ -166,10 +147,6 @@ impl Config {
             "1" | "yes" | "true"
         );
 
-        // Python keeps these in a set, so an order-dependent error message
-        // could name a different bad entry; sorted here, and the parity test
-        // compares the message only when there is one bad entry.
-        // `_NEVER_BLOCK | {entries}`: loopback is always in the set.
         let mut entries: BTreeSet<String> = env("IPS_ALLOWED_IPS")
             .unwrap_or_default()
             .split(',')
@@ -179,8 +156,8 @@ impl Config {
         let operator_allowlist = !entries.is_empty();
         entries.extend(["127.0.0.1", "::1", "localhost"].map(String::from));
         // The SSH session this sensor was started from is allowlisted when
-        // SSH_CLIENT is set (config._ssh_peer): being firewalled off by your own IPS is the
-        // likeliest way to lose a remote box.
+        // SSH_CLIENT is set: being firewalled off by your own IPS is the likeliest
+        // way to lose a remote box.
         if let Some(peer) = env("SSH_CLIENT")
             .and_then(|v| v.split_whitespace().next().map(String::from))
             .and_then(|p| p.parse::<IpAddr>().ok())
@@ -194,9 +171,8 @@ impl Config {
             }
             let net = parse_network(entry).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "IPS_ALLOWED_IPS entry {} is not an IP address or CIDR network. Refusing to \
-                     start with an allowlist that would not protect what it names.",
-                    repr(entry)
+                    "IPS_ALLOWED_IPS entry {entry:?} is not an IP address or CIDR network. Refusing to \
+                     start with an allowlist that would not protect what it names."
                 )
             })?;
             allowed.push(unmapped(net));
@@ -231,9 +207,8 @@ impl Config {
         let digits = !siem_port.is_empty() && siem_port.bytes().all(|b| b.is_ascii_digit());
         if siem_emit && !(digits && siem_port.parse::<u16>().is_ok_and(|p| p > 0)) {
             anyhow::bail!(
-                "SOC_INGEST_PORT={} is not a port (1-65535). Set IPS_SIEM_EMIT=0 to run without \
-                 the SIEM.",
-                repr(&siem_port)
+                "SOC_INGEST_PORT={siem_port:?} is not a port (1-65535). Set IPS_SIEM_EMIT=0 to run without \
+                 the SIEM."
             );
         }
 
@@ -284,10 +259,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn networks_like_python() {
+    fn networks_are_written_in_three_ways() {
         let n = |s: &str| parse_network(s).map(|n| n.to_string());
         assert_eq!(n("1.2.3.4/255.255.255.0").as_deref(), Some("1.2.3.0/24"));
-        assert_eq!(n("1.2.3.4/0.0.0.255").as_deref(), Some("1.2.3.0/24"));
         assert_eq!(n("198.51.100.7/24").as_deref(), Some("198.51.100.0/24"));
         assert_eq!(n("2001:db8::1/32").as_deref(), Some("2001:db8::/32"));
         assert_eq!(n("1.2.3.4").as_deref(), Some("1.2.3.4/32"));

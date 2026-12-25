@@ -1,16 +1,15 @@
-//! ipsd: the Rust IPS sensor.
+//! ipsd: the intrusion prevention sensor.
 //!
 //! Commands:
 //!
-//!   ipsd run [--rules FILE] [--seconds N]          (feature `live`)
+//!   ipsd run [--rules FILE] [--seconds N]          (feature `live`, Linux)
 //!       Capture on IPS_INTERFACE (default: loopback), inspect, alert and --
-//!       with IPS_MODE=block -- block. Same settings, same log lines, same
-//!       SIEM messages and the same refusals as the Python sensor.
+//!       with IPS_MODE=block -- block. The settings are in config.rs.
 //!
 //!   ipsd list
 //!   ipsd unblock ADDRESS... | --all [--dry-run]
 //!       Show or remove the firewall rules this IPS installed (only those:
-//!       they carry the "IPS Block" comment or rule name, or are in a set or
+//!       they carry the "IPS Block" comment, or are in a set or
 //!       table of ipsd's own).
 //!
 //!   ipsd status [--file FILE]
@@ -19,12 +18,10 @@
 //!       firewall, 2 stopped or silent for three minutes.
 //!
 //!   ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]
-//!              [--no-reassembly]
 //!       Run every packet of a capture through extraction and matching,
 //!       following connections as `run` does, and write what it found. Configuration is
 //!       read from the same IPS_* variables. Replay never blocks: the
-//!       `blocked` field of every SIEM message is false. --no-reassembly
-//!       looks at each packet alone, as the Python sensor does.
+//!       `blocked` field of every SIEM message is false.
 //!
 //!   ipsd match [--rules FILE]
 //!       Which rules a payload trips. One JSON object a line on stdin,
@@ -39,7 +36,7 @@
 //!
 //!   ipsd config --dump [--rules FILE]
 //!       Print the configuration the environment produces, as JSON, or
-//!       {"error": ...} with the Python sensor's refusal text.
+//!       {"error": ...} with the reason it is refused.
 //!
 //! The rules file defaults to Configurations/rules.json under the current
 //! directory (run from IPS/).
@@ -65,7 +62,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE] [--no-reassembly]\n       ipsd match [--rules FILE]\n       ipsd demo --pcap FILE [--rules FILE] [--rate N] [--seconds N]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
+pub(crate) const USAGE: &str = "usage: ipsd run [--rules FILE] [--seconds N]\n       ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]\n       ipsd match [--rules FILE]\n       ipsd demo --pcap FILE [--rules FILE] [--rate N] [--seconds N]\n       ipsd config --dump [--rules FILE]\n       ipsd status [--file FILE]\n       ipsd list\n       ipsd unblock ADDRESS... | --all [--dry-run]";
 
 pub(crate) fn parse_flags(
     args: &[String],
@@ -163,7 +160,7 @@ fn open_out(path: Option<&String>) -> Result<Option<Box<dyn Write>>> {
     })
 }
 
-/// `%Y-%m-%d %H:%M:%S.mmm` in local time, the Python line's format. Replay
+/// `%Y-%m-%d %H:%M:%S.mmm` in local time. Replay
 /// stamps a line with the packet's capture time, not the wall clock, so the
 /// same pcap gives the same log.
 fn stamp(ts: Duration) -> String {
@@ -180,7 +177,7 @@ fn replay(args: &[String]) -> Result<ExitCode> {
     let flags = parse_flags(
         args,
         &["--pcap", "--rules", "--events", "--log", "--ndjson"],
-        &["--no-reassembly"],
+        &[],
     )?;
     let pcap = flags
         .get("--pcap")
@@ -227,7 +224,6 @@ fn replay(args: &[String]) -> Result<ExitCode> {
         Ok(())
     };
 
-    let alone = flags.contains_key("--no-reassembly");
     let (mut shakes, mut insp) = (Handshakes::default(), Inspector::new(&matcher, CAPS));
     let (stats, zero) = (Stats::default(), Instant::now());
     let (mut first, mut last) = (None, Duration::ZERO);
@@ -239,15 +235,12 @@ fn replay(args: &[String]) -> Result<ExitCode> {
         // The capture's own clock, so that idle connections end as they did.
         let now = zero + last.saturating_sub(*first.get_or_insert(last));
         let t = Instant::now();
-        let Ok(mut p) = parse(&packet.data, link) else {
+        let Ok(p) = parse(&packet.data, link) else {
             busy += t.elapsed();
             continue;
         };
         // Which host sent a frame is not known here, and nothing is blocked.
-        let opening = shakes.note(&p, false).filter(|_| !alone);
-        if alone {
-            p.tcp = None;
-        }
+        let opening = shakes.note(&p, false);
         let m = Instant::now();
         let mut finished = Vec::new();
         while insp.expire(now, &stats) {
@@ -382,7 +375,7 @@ fn unblock(args: &[String]) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if all && b != Backend::Netsh {
+    if all {
         firewall::empty_sets(&SystemRunner);
         // The rest are rules, removed one by one. An address may have both.
         if let Ok(rest) = firewall::list_blocked(b, &SystemRunner) {
@@ -408,7 +401,7 @@ fn unblock(args: &[String]) -> Result<ExitCode> {
 
 #[cfg(not(feature = "live"))]
 fn run(_args: &[String]) -> Result<ExitCode> {
-    bail!("this ipsd was built without live capture; rebuild with: cargo build --release --features live")
+    bail!("this ipsd was built without live capture; on Linux, rebuild with: cargo build --release --features live")
 }
 
 #[cfg(feature = "live")]
@@ -423,7 +416,7 @@ mod live;
 fn main() -> ExitCode {
     // Before anything runs a firewall tool (`run`, `list`, `unblock`): pass
     // the capabilities this process holds on to its children. See caps.rs.
-    #[cfg(all(feature = "live", target_os = "linux"))]
+    #[cfg(feature = "live")]
     ips_core::caps::raise_ambient(&[ips_core::caps::CAP_NET_ADMIN, ips_core::caps::CAP_NET_RAW]);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {

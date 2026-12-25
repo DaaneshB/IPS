@@ -1,4 +1,4 @@
-//! The nftables backend (Linux, `IPS_FIREWALL=nftables`, ipsd only).
+//! The nftables backend (`IPS_FIREWALL=nftables`).
 //!
 //! ipsd owns one table, `inet ipsd`, and changes it in all-or-nothing
 //! transactions. It drops at prerouting before connection tracking and

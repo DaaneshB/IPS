@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# ipsd, the Rust IPS sensor, for the honeypot VPS. Build from IPS/:
+# ipsd, the IPS sensor, for the honeypot VPS. Build from IPS/:
 #
 #   docker build -f ipsd/Dockerfile -t ipsd .
 #

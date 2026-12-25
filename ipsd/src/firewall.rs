@@ -1,14 +1,11 @@
-//! Firewall commands, ported from `Handling.post_detection`: the same
-//! commands for blocking, checking, listing and removing, the same rule
-//! comment, the same parsing of what the firewall reports back. Building a
-//! command and parsing output are pure functions, tested without a
-//! firewall; running one goes through a [`Runner`], which tests replace.
+//! Firewall commands: blocking, checking, listing and removing, and the
+//! parsing of what the firewall reports back. Building a command and parsing
+//! output are pure functions, tested without a firewall; running one goes
+//! through a [`Runner`], which tests replace.
 //!
 //! Backends: nftables (one table of ipsd's own, written in `nft.rs`; only
 //! listing and removal are here), ipset (the default, one hash:ip set per
-//! address family with a kernel-side timeout), iptables/ip6tables, and netsh
-//! on Windows. A netsh rule survives a reboot; see the README before
-//! blocking on Windows.
+//! address family with a kernel-side timeout) and iptables/ip6tables.
 
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -30,20 +27,14 @@ pub enum Backend {
     Nftables,
     Iptables,
     Ipset,
-    Netsh,
 }
 
 impl Backend {
-    /// netsh on Windows whatever IPS_FIREWALL says, as in the Python sensor.
     pub fn from_config(firewall: &str) -> Backend {
-        if cfg!(windows) {
-            Backend::Netsh
-        } else if firewall == "nftables" {
-            Backend::Nftables
-        } else if firewall == "ipset" {
-            Backend::Ipset
-        } else {
-            Backend::Iptables
+        match firewall {
+            "nftables" => Backend::Nftables,
+            "ipset" => Backend::Ipset,
+            _ => Backend::Iptables,
         }
     }
 
@@ -52,7 +43,6 @@ impl Backend {
     pub fn and_others(self) -> Vec<Backend> {
         use Backend::*;
         match self {
-            Netsh => vec![Netsh],
             Nftables => vec![Nftables, Ipset, Iptables],
             Ipset => vec![Ipset, Nftables, Iptables],
             Iptables => vec![Iptables, Nftables, Ipset],
@@ -89,10 +79,6 @@ pub fn set_name(ip: &str) -> &'static str {
     }
 }
 
-fn rule_name(ip: &str) -> String {
-    format!("IPS Block {ip}")
-}
-
 /// Shared by -I, -C and -D so they cannot drift: `-D` matches the whole
 /// rule, comment included.
 fn rule_spec(ip: &str) -> Vec<String> {
@@ -111,17 +97,6 @@ fn rule_spec(ip: &str) -> Vec<String> {
 
 pub fn block_command(b: Backend, ip: &str) -> Vec<String> {
     match b {
-        Backend::Netsh => vec![
-            "netsh".into(),
-            "advfirewall".into(),
-            "firewall".into(),
-            "add".into(),
-            "rule".into(),
-            format!("name={}", rule_name(ip)),
-            "dir=in".into(),
-            "action=block".into(),
-            format!("remoteip={ip}"),
-        ],
         Backend::Nftables => unreachable!("nft.rs writes the nftables bans"),
         Backend::Ipset => s(&["ipset", "add", set_name(ip), ip, "-exist"]),
         Backend::Iptables => {
@@ -140,16 +115,6 @@ pub fn block_command(b: Backend, ip: &str) -> Vec<String> {
 
 pub fn check_command(b: Backend, ip: &str) -> Vec<String> {
     match b {
-        Backend::Netsh => {
-            vec![
-                "netsh".into(),
-                "advfirewall".into(),
-                "firewall".into(),
-                "show".into(),
-                "rule".into(),
-                format!("name={}", rule_name(ip)),
-            ]
-        }
         Backend::Nftables => unreachable!("nft.rs checks the nftables bans"),
         Backend::Ipset => s(&["ipset", "test", set_name(ip), ip]),
         Backend::Iptables => {
@@ -162,14 +127,6 @@ pub fn check_command(b: Backend, ip: &str) -> Vec<String> {
 
 pub fn unblock_command(b: Backend, ip: &str) -> Vec<String> {
     match b {
-        Backend::Netsh => vec![
-            "netsh".into(),
-            "advfirewall".into(),
-            "firewall".into(),
-            "delete".into(),
-            "rule".into(),
-            format!("name={}", rule_name(ip)),
-        ],
         Backend::Nftables => {
             let set = if is_v6(ip) { NFT_V6 } else { NFT_V4 };
             let element = format!("{{ {ip} }}");
@@ -205,14 +162,6 @@ pub fn unblock_commands(b: Backend, ip: &str) -> Vec<Vec<String>> {
 /// the IPv6 set) may be absent and is skipped if so.
 pub fn list_commands(b: Backend) -> Vec<Vec<String>> {
     match b {
-        Backend::Netsh => vec![s(&[
-            "netsh",
-            "advfirewall",
-            "firewall",
-            "show",
-            "rule",
-            "name=all",
-        ])],
         Backend::Nftables => [NFT_V4, NFT_V6]
             .iter()
             .map(|set| s(&["nft", "-j", "list", "set", "inet", "ipsd", set]))
@@ -291,7 +240,7 @@ pub fn parse_nft(json: &str) -> Result<Vec<(IpAddr, Option<Duration>)>, String> 
 }
 
 /// Addresses this IPS blocked, read back from the firewall's own output.
-pub fn parse_blocked(output: &str, netsh: bool) -> Vec<String> {
+pub fn parse_blocked(output: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |a: &str| {
@@ -303,14 +252,6 @@ pub fn parse_blocked(output: &str, netsh: bool) -> Vec<String> {
         for line in members.lines() {
             if let Some(first) = line.split_whitespace().next() {
                 add(first);
-            }
-        }
-        return found;
-    }
-    if netsh {
-        for line in output.lines() {
-            if let Some((_, rest)) = line.split_once("IPS Block ") {
-                add(rest.trim());
             }
         }
         return found;
@@ -337,7 +278,7 @@ pub fn parse_blocked(output: &str, netsh: bool) -> Vec<String> {
 /// One lookup of the exact connection that carried the detection. Without
 /// the ports, any flow from the address counted, and the operator's own
 /// address always has one, so spoofed ACKs "from" it could get the operator
-/// firewalled off the box. The Python sensor asks with `-L`, which walks the
+/// firewalled off the box. Not `-L`, which walks the
 /// kernel's whole table.
 pub fn conntrack_command(ip: &str, src_port: u16, dst: &str, dst_port: u16) -> Vec<String> {
     let (sport, dport) = (src_port.to_string(), dst_port.to_string());
@@ -530,7 +471,7 @@ pub fn list_blocked(b: Backend, runner: &dyn Runner) -> Result<Listing, String> 
                     }
                 }
             } else {
-                parse_blocked(&out.stdout, b == Backend::Netsh)
+                parse_blocked(&out.stdout)
             };
             for a in members {
                 if seen.insert(host(&a).to_string()) {
@@ -607,7 +548,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commands_match_the_python_sensor() {
+    fn each_backend_has_its_commands() {
         assert_eq!(
             block_command(Backend::Iptables, "198.51.100.4").join(" "),
             "iptables -I INPUT 1 -s 198.51.100.4 -j DROP -m comment --comment IPS Block"
@@ -624,20 +565,6 @@ mod tests {
             check_command(Backend::Ipset, "192.0.2.4").join(" "),
             "ipset test ips-block 192.0.2.4"
         );
-        assert_eq!(
-            block_command(Backend::Netsh, "192.0.2.4"),
-            s(&[
-                "netsh",
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                "name=IPS Block 192.0.2.4",
-                "dir=in",
-                "action=block",
-                "remoteip=192.0.2.4"
-            ])
-        );
         let [create, check, insert] = ipset_setup_commands("192.0.2.4", 3600, 100);
         assert_eq!(
             create.join(" "),
@@ -652,10 +579,8 @@ mod tests {
     }
 
     /// Answers by program name; a program not listed is not installed.
-    #[cfg(not(windows))]
     struct Fake(Vec<(&'static str, i32, &'static str)>);
 
-    #[cfg(not(windows))]
     impl Runner for Fake {
         fn feed(&self, cmd: &[String], _: &str, _: Duration) -> io::Result<Output> {
             let hit = self.0.iter().find(|(tool, _, _)| *tool == cmd[0]);
@@ -668,7 +593,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn a_block_made_by_the_other_backend_is_still_found_and_removed() {
         const RULE: &str =
@@ -769,14 +693,9 @@ mod tests {
                    -A INPUT -s 10.0.0.0/8 -j DROP\n\
                    -A INPUT -s 192.168.1.50/32 -j DROP -m comment --comment \"operator\"\n\
                    -A INPUT -s 198.51.100.4/32 -m comment --comment \"IPS Block\" -j DROP\n";
-        assert_eq!(parse_blocked(out, false), vec!["198.51.100.4/32"]);
+        assert_eq!(parse_blocked(out), vec!["198.51.100.4/32"]);
         let ipset = "Name: ips-block\nType: hash:ip\nMembers:\n192.0.2.4 timeout 86000\n198.51.100.9 timeout 5\n";
-        assert_eq!(
-            parse_blocked(ipset, false),
-            vec!["192.0.2.4", "198.51.100.9"]
-        );
-        let netsh = "Rule Name:   IPS Block 198.51.100.4\n-----\nRule Name:  Other\n";
-        assert_eq!(parse_blocked(netsh, true), vec!["198.51.100.4"]);
+        assert_eq!(parse_blocked(ipset), vec!["192.0.2.4", "198.51.100.9"]);
     }
 
     #[test]

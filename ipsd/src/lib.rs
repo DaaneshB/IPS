@@ -1,24 +1,27 @@
-//! ips-core: the detection core of the Rust IPS sensor.
+//! ips-core: everything ipsd does, as a library; `main.rs` is the command line.
 //!
-//! Every module here mirrors a piece of the Python sensor and is held to it
-//! by parity tests, not by reading the two side by side:
+//! In the order a packet meets them:
 //!
-//! * [`normalize`] -- `Handling.matcher.normalize_payload`
-//! * [`matcher`]   -- `PatternMatcher.find_all_matches`
-//! * [`rules`]     -- `Configurations.config.load_rules` / `apply_extra_ports`
-//! * [`config`]    -- the `IPS_*` environment variables
-//! * [`packet`]    -- `Handling.sniffer.extract_packet`
-//! * [`events`]    -- the ALERT log line, the SIEM message, the ips-eval event
-//!
-//! [`nft`] (the nftables backend) and [`inspect`] (following connections,
-//! with [`flows`], [`stream`] and [`http1`]) are ipsd's own.
-//!
-//! The Python sensor stays the reference until the Rust one produces the
-//! same events on the same traffic (`ips-eval`, `tests/test_rust_parity.py`).
+//! * [`config`], [`rules`] -- the `IPS_*` settings and rules.json, at the start
+//! * `capture` (Linux) -- packets off the interface, to one worker per connection
+//! * [`packet`] -- addresses, ports and payload of one frame
+//! * [`normalize`], [`matcher`] -- which rules a payload trips
+//! * [`inspect`] -- the same over a whole connection, with [`flows`],
+//!   [`stream`] and [`http1`]
+//! * [`sensor`] -- what to do about a match, with [`decide`], [`threshold`]
+//!   and [`alertgate`]
+//! * [`events`], [`logger`], [`siem`] -- telling people and the SIEM
+//! * [`blocker`], with [`firewall`], [`nft`] and [`origin`] -- the ban, once the
+//!   source is proven
+//! * [`stats`], [`health`] -- counting every packet, and saying so
+//! * `caps`, `lockdown` (Linux) -- giving up every right that is not needed
+
+#[cfg(all(feature = "live", not(target_os = "linux")))]
+compile_error!("live capture is Linux only: build without `--features live`");
 
 pub mod alertgate;
 pub mod blocker;
-#[cfg(all(feature = "live", target_os = "linux"))]
+#[cfg(feature = "live")]
 pub mod caps;
 #[cfg(feature = "live")]
 pub mod capture;
@@ -30,11 +33,7 @@ pub mod flows;
 pub mod health;
 pub mod http1;
 pub mod inspect;
-#[cfg(all(
-    feature = "live",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "live", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod lockdown;
 pub mod logger;
 pub mod matcher;
@@ -42,7 +41,6 @@ pub mod nft;
 pub mod normalize;
 pub mod origin;
 pub mod packet;
-pub mod pyfmt;
 pub mod rules;
 pub mod sensor;
 pub mod siem;

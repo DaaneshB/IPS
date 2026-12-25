@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 /// A hung tool is killed after this.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Bounded, like `post_detection._block_queue`: a spray of spoofed sources
-/// used to grow the queue without limit, each request a conntrack run with
-/// real blocks waiting behind it. Overflow is dropped and counted.
+/// Bounded: a spray of forged sources would otherwise grow the queue without
+/// limit, each request a conntrack run with real blocks waiting behind it.
+/// Overflow is dropped and counted.
 pub const QUEUE_MAX: usize = 1024;
 const BATCH: usize = 256;
 /// How often the kernel's table is compared with the ledger.
@@ -119,7 +119,7 @@ pub struct Core {
     logger: Arc<Logger>,
     /// Set by `prepare` for the nftables backend.
     ledger: Mutex<Option<Ledger<Nft>>>,
-    /// Address -> when the block ends (iptables and netsh rules never do).
+    /// Address -> when the block ends (iptables rules never do).
     blocked: Mutex<HashMap<String, Option<Instant>>>,
     ipset_ready: Mutex<HashSet<&'static str>>,
     refused_flows: Mutex<HashMap<(String, u16, u16), Instant>>,
@@ -167,7 +167,7 @@ impl Core {
     }
 
     fn asks_conntrack(&self) -> bool {
-        self.backend != Backend::Netsh && self.conntrack_check != "off"
+        self.conntrack_check != "off"
     }
 
     /// Make sure blocking can work, before anything claims that it does:
@@ -212,9 +212,6 @@ impl Core {
     /// A block outlives the settings it was made under. Our table lets the
     /// allowlist through, but not past a rule in another backend.
     fn release_allowed(&self, allowed: &[ipnet::IpNet]) {
-        if self.backend == Backend::Netsh {
-            return;
-        }
         let Ok(list) = firewall::list_blocked(self.backend, &*self.runner) else {
             return;
         };
@@ -368,7 +365,7 @@ impl Core {
         true
     }
 
-    /// ipset, iptables, ip6tables, netsh: one address, one command.
+    /// ipset, iptables, ip6tables: one address, one command.
     fn block_one(&self, ip: &str) -> BlockResult {
         if self.backend == Backend::Ipset && !self.ensure_ipset(ip) {
             let set = firewall::set_name(ip);

@@ -1,6 +1,6 @@
-//! Live capture (feature `live`): libpcap on Linux, Npcap on Windows.
+//! Live capture (feature `live`, Linux only), through libpcap.
 //!
-//! The thread model is the Python sensor's: one capture thread extracts the
+//! One capture thread extracts the
 //! fields and hands them to bounded queues; IPS_NUM_WORKERS threads match
 //! and respond; when a queue is full the packet is dropped and counted. The
 //! main thread reports the counters, checks that every thread is alive
@@ -23,37 +23,22 @@ use std::time::{Duration, Instant};
 
 /// How long a read waits before checking the stop flag.
 ///
-/// On Linux the read timeout alone does not do this: with immediate mode on
+/// The read timeout alone does not do this: with immediate mode on
 /// (needed so a packet is inspected when it arrives, not when a buffer
 /// fills), libpcap 1.10 polls with no timeout and an idle interface never
 /// returns -- a stopped sensor then hung on shutdown, found by the namespace
-/// test. So on Unix the handle is non-blocking and the capture thread waits
+/// test. So the handle is non-blocking and the capture thread waits
 /// in poll(2) itself, for at most this long.
 const READ_TIMEOUT_MS: i32 = 250;
 
-/// The default interface: "lo" on Linux; on Windows, Npcap's loopback
-/// device if it is installed. Loopback is preferred as in the Python
-/// sensor: nothing there belongs to anyone else, so a block cannot cut the
-/// machine off.
-pub fn default_interface() -> String {
-    if !cfg!(windows) {
-        return "lo".into();
-    }
-    interfaces()
-        .into_iter()
-        .find(|n| n.to_lowercase().contains("npf_loopback"))
-        .unwrap_or_else(|| r"\Device\NPF_Loopback".into())
-}
+/// Loopback, unless IPS_INTERFACE says otherwise: nothing there belongs to
+/// anyone else, so a block cannot cut the machine off.
+pub const LOOPBACK: &str = "lo";
 
 pub fn interfaces() -> Vec<String> {
     pcap::Device::list()
         .map(|l| l.into_iter().map(|d| d.name).collect())
         .unwrap_or_default()
-}
-
-/// Whether blocking on this interface is safe from self-lockout.
-pub fn is_loopback(name: &str) -> bool {
-    !name.is_empty() && (name == "lo" || name.to_lowercase().contains("loopback"))
 }
 
 /// Payload bytes waiting across all queues. The packet count alone bounds
@@ -120,7 +105,6 @@ pub fn wide_filters(bpf: &str) -> [String; 2] {
 /// Ethernet: a frame under 48 bytes has no TCP flags to read, and reading them
 /// would refuse it. Not `len >= 48`: libpcap 1.10 then gets the offsets behind
 /// a second VLAN tag wrong.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn wide_filters_own(bpf: &str) -> [String; 2] {
     each_tag(&format!(
         "(({}) and not (inbound and greater 48 and {SYN_ACK}))",
@@ -153,7 +137,6 @@ const MAX_TAGGED_PORTS: usize = 100;
 /// Hold the low descriptor numbers, so that the capture gets a high one. The
 /// firewall tools inherit the filter in lockdown.rs, which goes by number,
 /// and their own sockets take the lowest numbers.
-#[cfg(target_os = "linux")]
 fn hold_low_descriptors() -> Result<Vec<std::fs::File>, String> {
     use std::os::fd::AsRawFd;
     let mut held = Vec::new();
@@ -171,7 +154,6 @@ fn hold_low_descriptors() -> Result<Vec<std::fs::File>, String> {
 /// Open the device and install the filter. Separate from `start` so a bad
 /// interface or filter is a startup refusal, not a dead capture thread.
 pub fn open(interface: &str, bpf: &str) -> Result<Opened, String> {
-    #[cfg(target_os = "linux")]
     let _held = hold_low_descriptors()?;
     let mut cap = pcap::Capture::from_device(interface)
         .map_err(|e| e.to_string())?
@@ -207,8 +189,7 @@ pub fn open(interface: &str, bpf: &str) -> Result<Opened, String> {
             }
         }
         match set {
-            Some(_) if interface == "lo" => origin = Origin::Loopback,
-            #[cfg(target_os = "linux")]
+            Some(_) if interface == LOOPBACK => origin = Origin::Loopback,
             Some(i) if cap.get_datalink().0 == 1 => {
                 if let Some(since) = crate::origin::attach(&cap, &wide_filters_own(bpf)[i]) {
                     origin = Origin::leaving(interface, since);
@@ -224,7 +205,6 @@ pub fn open(interface: &str, bpf: &str) -> Result<Opened, String> {
             }
         }
     }
-    #[cfg(unix)]
     let cap = cap.setnonblock().map_err(|e| e.to_string())?;
     let dlt = cap.get_datalink().0;
     let link =
@@ -447,7 +427,6 @@ fn fault(sensor: &Sensor, payload: &[u8]) {
     }
 }
 
-#[cfg(unix)]
 fn wait_readable(cap: &pcap::Capture<pcap::Active>) {
     use std::os::unix::io::AsRawFd;
     let mut fds = libc::pollfd {
@@ -459,11 +438,6 @@ fn wait_readable(cap: &pcap::Capture<pcap::Active>) {
     unsafe {
         libc::poll(&mut fds, 1, READ_TIMEOUT_MS);
     }
-}
-
-#[cfg(not(unix))]
-fn wait_readable(_cap: &pcap::Capture<pcap::Active>) {
-    // Npcap's read timeout already returned after READ_TIMEOUT_MS.
 }
 
 impl Running {

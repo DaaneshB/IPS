@@ -1,6 +1,6 @@
 //! The SIEM socket: line-delimited JSON to the collector
-//! (SOC_INGEST_HOST:SOC_INGEST_PORT, default 127.0.0.1:5140), the same
-//! `hello` and `ips_detection` messages the Python sensor sends.
+//! (SOC_INGEST_HOST:SOC_INGEST_PORT, default 127.0.0.1:5140): one
+//! `hello`, then an `ips_detection` for each hit.
 //!
 //! Best effort by construction: `emit` puts the message on a bounded queue
 //! and returns; a full queue drops the detection for the SIEM (counted,
@@ -11,9 +11,6 @@
 //! connection ends, a new one is tried at least SPACING after the old one
 //! began, and the detections wait in the queue for that one try. A collector
 //! that hangs up again and again so gets one connection a second.
-//!
-//! KNOWN DIFFERENCE: the Python sensor falls back to the in-process soc_core
-//! hook while it has never reached a collector. ipsd has no such hook.
 
 use crate::logger::{Fields, Logger};
 use serde_json::{json, Value};

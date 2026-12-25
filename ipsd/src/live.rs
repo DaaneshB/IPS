@@ -1,11 +1,9 @@
 //! `ipsd run`: startup checks, banner, capture, heartbeat, shutdown.
-//! The refusals and messages follow the Python sensor's (`sniffer.py`);
-//! where a command is named, it is ipsd's own.
 
 use crate::{env, parse_flags, rules_path, USAGE};
 use anyhow::Result;
 use ips_core::blocker::{Blocker, Core};
-use ips_core::capture::{self, default_interface, is_loopback};
+use ips_core::capture::{self, LOOPBACK};
 use ips_core::config::Config;
 use ips_core::firewall::{Backend, SystemRunner};
 use ips_core::health::{self, Health};
@@ -50,9 +48,8 @@ fn refuse_block_on_live(interface: &str) -> String {
     format!(
         "Refusing to start.\n\n  Mode 'block' on interface {interface:?}, which is not loopback.\n\n\
          A detection installs a real firewall rule against the source address.\n\
-         On Windows that rule persists across reboots. If a signature fires on\n\
-         your default gateway or DNS resolver, this machine loses the network and\n\
-         stays that way.\n\nPick one:\n\
+         If a signature fires on your default gateway or DNS resolver, this\n\
+         machine loses the network until the block ends.\n\nPick one:\n\
          \x20 IPS_MODE=alert                 detect and log, install nothing  <- start here\n\
          \x20 IPS_ALLOWED_IPS=<gw>,<dns>     never block these\n\
          \x20 IPS_CONFIRM_BLOCK=1            yes, really block on live traffic\n\n\
@@ -81,13 +78,13 @@ fn refuse_uncapped_iptables(interface: &str) -> String {
 /// Why block mode must not start on this interface. On loopback it always
 /// may: nothing there belongs to anyone else.
 fn unsafe_to_block(cfg: &Config, interface: &str) -> Option<String> {
-    if cfg.mode != "block" || is_loopback(interface) {
+    if cfg.mode != "block" || interface == LOOPBACK {
         None
     } else if !cfg.confirm_block {
         Some(refuse_block_on_live(interface))
     } else if !cfg.operator_allowlist {
         Some(refuse_block_without_allowlist(interface))
-    } else if cfg.firewall == "iptables" && !cfg!(windows) {
+    } else if cfg.firewall == "iptables" {
         Some(refuse_uncapped_iptables(interface))
     } else {
         None
@@ -116,7 +113,6 @@ const LOSS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Give up what the sensor does not need, once the capture is open and
 /// before any thread exists. Returns the line for the log.
-#[cfg(target_os = "linux")]
 fn lock_down(cap: &capture::Opened, block: bool) -> std::io::Result<&'static str> {
     use ips_core::caps::{drop_caps, CAP_NET_ADMIN, CAP_NET_RAW};
     // The firewall tools need NET_ADMIN, and iptables-legacy NET_RAW as well.
@@ -243,7 +239,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     let interface = cfg
         .interface_override
         .clone()
-        .unwrap_or_else(default_interface);
+        .unwrap_or_else(|| LOOPBACK.into());
 
     // Checked before the banner, so a refusal is the only thing printed.
     if let Some(why) = unsafe_to_block(&cfg, &interface) {
@@ -255,13 +251,11 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         let listing: Vec<String> = names.iter().map(|n| format!("    {n}")).collect();
         complain!(
             "Refusing to start.\n\n  Interface {interface:?} does not exist on this machine.\n\n\
-             Available:\n{}\n\nSet one with IPS_INTERFACE. On Windows, loopback capture needs the\n\
-             Npcap loopback adapter, which is an option in the Npcap installer.",
+             Available:\n{}\n\nSet one with IPS_INTERFACE.",
             listing.join("\n")
         );
         return Ok(ExitCode::from(2));
     }
-    #[cfg(target_os = "linux")]
     if cfg.mode == "block" && !ips_core::caps::has(ips_core::caps::CAP_NET_ADMIN) {
         complain!(
             "Refusing to start.\n\n  Mode 'block' without the right to change the firewall (CAP_NET_ADMIN).\n\n\
@@ -280,16 +274,13 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         Err(e) => {
             complain!(
                 "Refusing to start.\n\n  Could not capture on {interface:?}: {e}\n\n  Filter: {}\n\n\
-                 Capturing needs root or CAP_NET_RAW on Linux (see deploy/ipsd.service), and an\n\
-                 elevated prompt on Windows unless Npcap was installed without the\n\
-                 Administrators-only restriction.",
+                 Capturing needs root or CAP_NET_RAW (see deploy/ipsd.service).",
                 if cfg.bpf_filter.is_empty() { "(none)" } else { &cfg.bpf_filter }
             );
             return Ok(ExitCode::from(2));
         }
     };
 
-    #[cfg(target_os = "linux")]
     let locked = match lock_down(&opened, cfg.mode == "block") {
         Ok(line) => line,
         Err(e) => {
@@ -301,8 +292,6 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     };
-    #[cfg(not(target_os = "linux"))]
-    let locked = "The capture handle can still send: receive-only is available on Linux";
 
     let logger = Arc::new(Logger::new(Some(cfg.log_file.clone()), true));
     let backend = Backend::from_config(&cfg.firewall);
@@ -343,7 +332,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         "=".repeat(60)
     );
     logger.info("Pattern matcher initialized using Aho-Corasick algorithm");
-    let scope = if is_loopback(&interface) {
+    let scope = if interface == LOOPBACK {
         "loopback"
     } else {
         "LIVE TRAFFIC"
@@ -573,10 +562,8 @@ mod tests {
         };
         refused(&[block, mine], "IPS_CONFIRM_BLOCK=1");
         refused(&[block, sure], "with an empty IPS_ALLOWED_IPS");
-        if !cfg!(windows) {
-            let uncapped = ("IPS_FIREWALL", "iptables");
-            refused(&[block, sure, mine, uncapped], "IPS_FIREWALL=nftables");
-        }
+        let uncapped = ("IPS_FIREWALL", "iptables");
+        refused(&[block, sure, mine, uncapped], "IPS_FIREWALL=nftables");
         assert_eq!(ask("eth0", &[block, sure, mine]), None);
         assert_eq!(ask("eth0", &[]), None, "alert mode");
     }

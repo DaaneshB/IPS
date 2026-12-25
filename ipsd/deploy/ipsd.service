@@ -20,7 +20,7 @@
 # `ipsd unblock --all` lifts them, and those an older ipsd made with ipset.
 
 [Unit]
-Description=ipsd signature IPS (Rust)
+Description=ipsd signature IPS
 After=network-online.target
 Wants=network-online.target
 

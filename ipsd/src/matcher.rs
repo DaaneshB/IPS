@@ -1,10 +1,9 @@
-//! Multi-pattern matching with the Python sensor's semantics
-//! (`PatternMatcher.find_all_matches`):
+//! Searching one payload for every pattern at once (Aho-Corasick):
 //!
 //! * normalise (decode once), then case-fold the whole payload;
 //! * every rule whose pattern occurs, each once, scoped by destination port;
 //! * ordered by where the pattern ends; at the same end, the longer pattern
-//!   first (pyahocorasick's order, which the Python fallback also follows).
+//!   first (so the more specific rule names the alert).
 //!
 //! Overlapping search, not leftmost-first: with a non-overlapping scan,
 //! "../../etc/passwd" fires the traversal rule and swallows the credential
@@ -64,7 +63,7 @@ impl Matcher {
     }
 
     /// The hot path. `payload` is the bytes off the wire; `sc.found` holds
-    /// the matching rules, in the Python order, as (end, order, rule index).
+    /// the matching rules, in that order, as (end, order, rule index).
     /// ASCII, which is almost everything, is searched where it lies: the
     /// automaton ignores ASCII case, so nothing is folded or copied. Any
     /// non-ASCII byte takes the full decode + casefold path.
@@ -171,7 +170,7 @@ pub struct Scratch {
     pub found: Vec<(usize, usize, usize)>,
 }
 
-/// `urllib.parse.unquote_plus` on bytes; an invalid escape is left alone.
+/// Percent escapes and `+` decoded, on bytes; an invalid escape is left alone.
 fn unquote_plus(src: &[u8], out: &mut Vec<u8>) {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut i = 0;

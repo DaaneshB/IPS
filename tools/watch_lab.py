@@ -4,7 +4,8 @@
 
 ipsd runs in a Linux container that shares the target's network, so it sees
 the target's traffic and nothing else on this computer. It is the program
-the VPS runs. Needs Docker, but no Npcap and no Administrator window.
+the VPS runs. Needs Docker, and the target running: `labctl up juice-shop`,
+from https://github.com/DaaneshB/CLI_lab.
 
 ipsd prints its log lines. This script shows them and adds them to --log,
 which `soc-ingest tail` (started by the SIEM's run-stack) reads. Start
