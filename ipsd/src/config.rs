@@ -28,7 +28,6 @@ pub struct Config {
     pub block_max: i64,
     pub conntrack_check: String,
     pub decode_payloads: bool,
-    pub firewall: String,
     pub num_workers: i64,
     pub queue_maxsize: i64,
     pub extra_ports: Vec<(u16, u16, usize)>,
@@ -58,7 +57,8 @@ fn choice(env: Env, name: &str, default: &str, choices: &[&str]) -> anyhow::Resu
     Ok(value)
 }
 
-/// The longest that ipset takes, in seconds: 24 days.
+/// The longest ban, in seconds: 24 days. Any limit would do that keeps the
+/// end of a ban within what the clock can hold.
 const MAX_BLOCK_TIMEOUT: i64 = 2_147_483;
 
 fn env_int(env: Env, name: &str, default: i64, minimum: i64) -> anyhow::Result<i64> {
@@ -191,12 +191,11 @@ impl Config {
         let block_max = env_int(env, "IPS_BLOCK_MAX", 65536, 1)?;
         let conntrack_check = choice(env, "IPS_CONNTRACK_CHECK", "auto", &["auto", "on", "off"])?;
         let decode_payloads = env("IPS_DECODE_PAYLOADS").as_deref() != Some("0");
-        let firewall = choice(
-            env,
-            "IPS_FIREWALL",
-            "ipset",
-            &["iptables", "ipset", "nftables"],
-        )?;
+        if let Some(other) = env("IPS_FIREWALL").filter(|v| v.trim().to_lowercase() != "nftables") {
+            anyhow::bail!(
+                "IPS_FIREWALL={other:?}: ipsd bans with nftables only now, remove this setting"
+            );
+        }
         let num_workers = env_int(env, "IPS_NUM_WORKERS", 1, 1)?;
         let queue_maxsize = env_int(env, "IPS_QUEUE_MAXSIZE", 10000, 1)?;
 
@@ -231,7 +230,6 @@ impl Config {
             block_max,
             conntrack_check,
             decode_payloads,
-            firewall,
             num_workers,
             queue_maxsize,
             extra_ports,
@@ -320,7 +318,6 @@ mod tests {
         assert_eq!(c.heartbeat_seconds, 2.5);
         assert_eq!((c.block_timeout_seconds, c.block_max), (2147483, 9));
         assert_eq!(c.conntrack_check, "off");
-        assert_eq!(c.firewall, "nftables");
         assert_eq!((c.num_workers, c.queue_maxsize), (8, 500));
         assert!(!c.decode_payloads);
         assert_eq!(
@@ -390,7 +387,7 @@ mod tests {
             ("IPS_BLOCK_TIMEOUT", "2147484"),
             ("IPS_BLOCK_MAX", "lots"),
             ("IPS_CONNTRACK_CHECK", "maybe"),
-            ("IPS_FIREWALL", "pf"),
+            ("IPS_FIREWALL", "ipset"),
             ("IPS_NUM_WORKERS", "0"),
             ("IPS_EXTRA_PORTS", "3000:9999"),
             ("IPS_EXTRA_PORTS", "http"),

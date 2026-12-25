@@ -2,7 +2,7 @@
 block, list, unblock -- inside a throwaway network namespace.
 
 Runs only where that is possible: Linux, root (or CAP_NET_ADMIN +
-CAP_SYS_ADMIN), `unshare`, `iptables`, `ipset`, `conntrack`, and an ipsd
+CAP_SYS_ADMIN), `unshare`, `nft`, `conntrack`, and an ipsd
 built with `--features live`. Everywhere else it skips -- including every
 developer laptop, where it must never touch the host firewall. The
 namespace is the safety: the rules it installs vanish with it.
@@ -41,7 +41,7 @@ def _live_build() -> bool:
 def _can_unshare() -> bool:
     if not sys.platform.startswith("linux") or os.geteuid() != 0:
         return False
-    if not all(shutil.which(t) for t in ("unshare", "ip", "iptables", "ipset", "nft", "conntrack")):
+    if not all(shutil.which(t) for t in ("unshare", "ip", "nft", "conntrack")):
         return False
     return subprocess.run(["unshare", "-n", "true"], capture_output=True).returncode == 0
 
@@ -60,7 +60,7 @@ if os.environ.get("IPSD_TEST_AS_ROOT"):  # CI: all of this skipping is a failure
 
 pytestmark = pytest.mark.skipif(
     not (_can_unshare() and _live_build()),
-    reason="needs Linux root with unshare/iptables/ipset/nft/conntrack and ipsd built --features live",
+    reason="needs Linux root with unshare/nft/conntrack and ipsd built --features live",
 )
 
 # /sys shows the network namespace it was mounted in, and ipsd asks it.
@@ -113,31 +113,24 @@ SCRIPT = textwrap.dedent('''
     ip link set lo up
     ip addr add 192.0.2.1/32 dev lo; ip addr add 192.0.2.9/32 dev lo
     ip -6 addr add 2001:db8::1/128 dev lo nodad; ip -6 addr add 2001:db8::9/128 dev lo nodad
-    # The kernel tracks connections only while some rule asks. ufw's do on a
-    # real server; the nftables backend brings its own.
-    if [ "$IPS_FIREWALL" != nftables ]; then
-        iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-        ip6tables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null
-    fi
     python3 "$OUT/server.py" >"$OUT/server.out" 2>&1 &
     for _ in $(seq 50); do [ -e "$OUT/server.ready" ] && break; sleep 0.1; done
     $RUNAS "$IPSD" run --rules "$RULES" --seconds 6 > "$OUT/run.out" 2>&1 &
     ipsd=$!
     sleep 1.5
+    echo "caps: $(grep CapEff /proc/$ipsd/status | cut -f2)"
     echo "attack: $(python3 "$OUT/client.py" "$FAM" "$SRC" "$DST" 6)"
     sleep 1
     echo "after: $(python3 "$OUT/client.py" "$FAM" "$SRC" "$DST" 1)"
     echo "list: $("$IPSD" list | tail -n +2 | tr -d ' ' | tr '\\n' ' ')"
-    # As an admin's shell runs it: without the service's IPS_FIREWALL.
-    echo "listdefault: $(env -u IPS_FIREWALL "$IPSD" list | tail -n +2 | wc -l)"
-    env -u IPS_FIREWALL "$IPSD" unblock --all >/dev/null
+    "$IPSD" unblock --all >/dev/null
     echo "unblocked: $(python3 "$OUT/client.py" "$FAM" "$SRC" "$DST" 1)"
     wait $ipsd; echo "exit: $?"
     kill %1
 ''')
 
 
-def _run(tmp_path: Path, family: str, firewall: str, extra_env: dict | None = None) -> dict:
+def _run(tmp_path: Path, family: str, extra_env: dict | None = None) -> dict:
     (tmp_path / "client.py").write_text(CLIENT)
     (tmp_path / "server.py").write_text(SERVER)
     src, dst = ("2001:db8::9", "2001:db8::1") if family == "6" else ("192.0.2.9", "192.0.2.1")
@@ -145,7 +138,7 @@ def _run(tmp_path: Path, family: str, firewall: str, extra_env: dict | None = No
         "PATH": os.environ["PATH"], "IPSD": str(IPSD), "RULES": str(RULES), "OUT": str(tmp_path),
         "FAM": family, "SRC": src, "DST": dst, "RUNAS": "",
         "IPS_MODE": "block", "IPS_SIEM_EMIT": "0", "IPS_EXTRA_PORTS": "8080",
-        "IPS_FIREWALL": firewall, "IPS_LOG_FILE": str(tmp_path / "ips.log"),
+        "IPS_LOG_FILE": str(tmp_path / "ips.log"),
         **(extra_env or {}),
     }
     proc = subprocess.run(["unshare", "-nm", "bash", "-c", SYSFS + SCRIPT], env=env, capture_output=True,
@@ -156,26 +149,23 @@ def _run(tmp_path: Path, family: str, firewall: str, extra_env: dict | None = No
     return lines
 
 
-@pytest.mark.parametrize("family,firewall", [
-    ("4", "iptables"), ("6", "iptables"), ("4", "ipset"), ("4", "nftables"), ("6", "nftables")])
-def test_blocks_a_proven_attacker_then_unblocks(tmp_path, family, firewall):
+@pytest.mark.parametrize("family", ["4", "6"])
+def test_blocks_a_proven_attacker_then_unblocks(tmp_path, family):
     if family == "6" and not _has_ipv6():
         pytest.skip("this kernel has no IPv6")
-    r = _run(tmp_path, family, firewall)
+    r = _run(tmp_path, family)
     assert r["attack"].split()[:5] == ["ok"] * 5, r
     assert "[BLOCK] Blocked IP:" in r["log"], r["log"]
     assert r["after"] == "TimeoutError", "the block did not take: " + r["run"]
-    assert r["list"].strip(), "ipsd list showed nothing"
-    assert r["listdefault"].strip() == "1", "list without IPS_FIREWALL missed the block"
+    assert len(r["list"].split()) == 1, "ipsd list: " + r["list"]
     assert r["unblocked"] == "ok"
     assert r["exit"] == "0", r["run"]
 
 
-@pytest.mark.parametrize("firewall", ["iptables", "nftables"])
 @pytest.mark.parametrize("grant", ["ambient", "file"])
-def test_blocks_as_an_unprivileged_user_with_capabilities(grant, firewall):
-    """Not root: only CAP_NET_RAW (capture) and CAP_NET_ADMIN (iptables,
-    ipset, nft, conntrack). `ambient` is how deploy/ipsd.service grants them
+def test_blocks_as_an_unprivileged_user_with_capabilities(grant):
+    """Not root: only CAP_NET_RAW (capture) and CAP_NET_ADMIN (nft,
+    conntrack). `ambient` is how deploy/ipsd.service grants them
     (AmbientCapabilities=); `file` is how the container image does
     (setcap on the binary), where ipsd must pass them on to the firewall
     tools itself (caps.rs)."""
@@ -195,24 +185,25 @@ def test_blocks_as_an_unprivileged_user_with_capabilities(grant, firewall):
         runas += " --inh-caps=+net_admin,+net_raw --ambient-caps=+net_admin,+net_raw"
     else:
         subprocess.run(["setcap", "cap_net_admin,cap_net_raw+eip", str(binary)], check=True)
-    r = _run(tmp_path, "4", firewall, {"IPSD": str(binary), "RULES": str(rules), "RUNAS": runas})
+    r = _run(tmp_path, "4", {"IPSD": str(binary), "RULES": str(rules), "RUNAS": runas})
     try:
         assert "[BLOCK] Blocked IP:" in r["log"], r["run"] + r["log"]
         assert r["after"] == "TimeoutError"
+        assert int(r["caps"], 16) == 1 << 12, "it keeps CAP_NET_ADMIN and nothing else"
         assert r["exit"] == "0", r["run"]
     finally:
         shutil.rmtree(tmp_path, ignore_errors=True)
 
 
 def test_alert_mode_installs_nothing(tmp_path):
-    r = _run(tmp_path, "4", "iptables", {"IPS_MODE": "alert"})
+    r = _run(tmp_path, "4", {"IPS_MODE": "alert"})
     assert r["log"].count("[ALERT]") >= 6
     assert "[BLOCK]" not in r["log"]
     assert r["after"] == "ok" and r["list"].strip() == ""
 
 
-@pytest.mark.parametrize("tool,firewall", [("conntrack", "iptables"), ("nft", "nftables")])
-def test_block_mode_does_not_start_when_it_could_not_block(tmp_path, tool, firewall):
+@pytest.mark.parametrize("tool", ["conntrack", "nft"])
+def test_block_mode_does_not_start_when_it_could_not_block(tmp_path, tool):
     """`auto` used to go on without conntrack, on a flag anyone can forge."""
     links = tmp_path / "bin"
     links.mkdir()
@@ -221,13 +212,13 @@ def test_block_mode_does_not_start_when_it_could_not_block(tmp_path, tool, firew
             if f.name != tool:
                 (links / f.name).unlink(missing_ok=True)
                 (links / f.name).symlink_to(f)
-    r = _run(tmp_path, "4", firewall, {"PATH": str(links)})
+    r = _run(tmp_path, "4", {"PATH": str(links)})
     assert r["exit"] == "2" and "Refusing to start" in r["run"], r["run"]
     assert "[ERROR] Failed to block: " in r["log"] and "[BLOCK]" not in r["log"]
     assert r["after"] == "ok"
 
 
-# Block mode, nftables. The steps are the test's own; `attack SRC N` sends N
+# Block mode. The steps are the test's own; `attack SRC N` sends N
 # attacks over real connections, `clean SRC` one harmless request, and `tool NAME` wraps a program so that the
 # test can break it.
 DRILL = textwrap.dedent("""
@@ -258,7 +249,7 @@ def _drill(tmp_path: Path, steps: str, **env) -> tuple[dict, str, str]:
     (tmp_path / "client.py").write_text(CLIENT)
     (tmp_path / "server.py").write_text(SERVER)
     out, run, log = _flood(tmp_path, DRILL + textwrap.dedent(steps) + "\nkill %1\n", **{
-        "IPS_MODE": "block", "IPS_FIREWALL": "nftables", "IPS_EXTRA_PORTS": "8080", **env})
+        "IPS_MODE": "block", "IPS_EXTRA_PORTS": "8080", **env})
     return dict(line.split(": ", 1) for line in out.splitlines() if ": " in line), run, log
 
 
@@ -421,40 +412,53 @@ def test_a_ban_cuts_open_connections_and_ends_by_itself(tmp_path):
     assert said["again"] == "TimeoutError" and log.count("[BLOCK]") == 2
 
 
-def test_unblock_all_empties_every_backend(tmp_path):
+def test_list_and_unblock_read_the_kernel(tmp_path):
     said, run, log = _drill(tmp_path, """
-        rule="INPUT -s 192.0.2.9 -m comment --comment"
-        ipset create ips-block hash:ip timeout 600; ipset add ips-block 192.0.2.8
-        iptables -I INPUT -m set --match-set ips-block src -j DROP
-        iptables -I $rule "IPS Block" -j DROP
-        # Allowlisted by now: let out of the old backend at the start.
-        ipset add ips-block 192.0.2.7
+        echo "none: $("$IPSD" list) $?, $("$IPSD" unblock --all) $?"
+        # Left by an earlier ipsd, and one of them allowlisted by now.
+        nft add table inet ipsd; for v in 4 6; do
+            nft add set inet ipsd ban$v "{ type ipv${v}_addr; flags timeout; }"; done
+        nft add element inet ipsd ban4 '{ 192.0.2.7 timeout 600s, 192.0.2.8 timeout 600s }'
         start 60
-        echo "allowed: $(clean 7)"
-        nft add element inet ipsd ban4 '{ 192.0.2.9 timeout 600s, 192.0.2.6 timeout 600s }'
+        echo "allowed: $(clean 7) $(banned 192.0.2.7)"
+        nft add element inet ipsd ban4 '{ 192.0.2.9 timeout 600s }'
+        nft add element inet ipsd ban6 '{ 2001:db8::9 timeout 600s }'
         echo "before: $("$IPSD" list | tail -n +2 | wc -l) $(clean 8) $(clean 9)"
-        "$IPSD" unblock --all > "$OUT/all"; echo "code: $?"
-        echo "told: $(grep -c unblocked "$OUT/all")"
-        echo "after: $("$IPSD" list) $(clean 8) $(clean 9)"
+        "$IPSD" unblock 192.0.2.8 no-address 2>/dev/null; echo "typo: $? $(banned 192.0.2.8)"
+        echo "dry: $("$IPSD" unblock 192.0.2.8 --dry-run) $(banned 192.0.2.8)"
+        "$IPSD" unblock 192.0.2.8 2001:db8::9 192.0.2.77 > "$OUT/some"; echo "some: $?"
+        echo "rest: $("$IPSD" list | tail -n +2 | tr -d ' ') $(clean 8)"
         # Thousands go at once, not one by one.
         python3 -c "print('add element inet ipsd ban4 {', ', '.join('10.9.%d.%d timeout 600s'
             % (i // 250, i % 250) for i in range(5000)), '}')" | nft -f -
-        echo "many: $(timeout 5 "$IPSD" unblock --all | grep -c unblocked)"
-        # A backend that cannot be read is named, and hides nothing.
-        nft add element inet ipsd ban4 '{ 192.0.2.6 timeout 600s }'
-        tool ipset "echo 'Cannot open session to kernel.' >&2; exit 1"; touch "$OUT/break"
-        echo "partly: $("$IPSD" list 2>"$OUT/err" | grep -c 192.0.2.6) $(grep -c 'Cannot open' "$OUT/err")"
-        "$IPSD" list >/dev/null 2>&1; echo "listcode: $?"
-        "$IPSD" unblock --all >/dev/null 2>&1; echo "partcode: $?"
-        echo "left: $(nft list set inet ipsd ban4 | grep -c 192.0.2.6)"
+        nft add element inet ipsd ban6 '{ 2001:db8::9 timeout 600s }'
+        echo "dryall: $("$IPSD" unblock --all --dry-run | grep -c 'would unblock')"
+        echo "all: $(timeout 5 "$IPSD" unblock --all | grep -c ' unblocked')"
+        echo "after: $("$IPSD" list) $(clean 9) $(nft list table inet ipsd | grep -c timeout.*expires)"
+        # Not being able to look is not the same as nothing there.
+        tool nft "echo 'Error: Could not process rule' >&2; exit 1"; touch "$OUT/break"
+        "$IPSD" list > "$OUT/list" 2>&1; echo "listcode: $? $(grep -c 'Could not process' "$OUT/list")"
+        "$IPSD" unblock --all >/dev/null 2>&1; echo "allcode: $?"
+        "$IPSD" unblock 192.0.2.9 >/dev/null 2>&1; echo "onecode: $?"
         finish
     """, IPS_ALLOWED_IPS="192.0.2.7")
-    assert said["allowed"] == "ok" and "192.0.2.7 is allowlisted now" in log, log
+    assert said["none"] == "nothing blocked by this IPS 0, nothing to unblock 0"
+    assert said["allowed"] == "ok 0" and "1 ban(s) carried over" in log, log
     assert said["before"] == "3 TimeoutError TimeoutError", run
-    assert (said["code"], said["told"], said["many"]) == ("0", "3", "5000")
-    assert said["listcode"] == "1"
-    assert said["after"] == "nothing blocked by this IPS ok ok"
-    assert (said["partly"], said["partcode"], said["left"]) == ("1 2", "1", "0")
+    assert said["typo"] == "1 1", "nothing is lifted when one address is wrong"
+    assert said["dry"].strip() == "would unblock 192.0.2.8 1"
+    assert said["some"] == "0"
+    assert (tmp_path / "some").read_text().split("\n")[:3] == [
+        "  unblocked 192.0.2.8", "  unblocked 2001:db8::9", "  192.0.2.77 was not blocked"]
+    assert said["rest"] == "192.0.2.9 ok"
+    assert (said["dryall"], said["all"]) == ("5002", "5002")
+    assert said["after"] == "nothing blocked by this IPS ok 0"
+    assert (said["listcode"], said["allcode"], said["onecode"]) == ("2 1", "2", "1")
+
+
+def test_a_firewall_that_is_gone_is_refused_by_name(tmp_path):
+    said, run, log = _drill(tmp_path, ': > "$OUT/ips.log"; start 5; finish', IPS_FIREWALL="ipset")
+    assert said["exit"] == "1" and "IPS_FIREWALL" in run and "nftables" in run, run
 
 
 FORGED = textwrap.dedent("""
@@ -510,7 +514,8 @@ def test_a_guessed_handshake_blocks_nobody(tmp_path):
     (tmp_path / "guessed.py").write_text(GUESSED)
     said, run, log = _drill(tmp_path, """
         # The victim hears nothing, as a machine that is switched off.
-        iptables -A INPUT -d 192.0.2.7 -j DROP
+        nft add table inet t; nft add chain inet t c "{ type filter hook input priority 0; }"
+        nft add rule inet t c ip daddr 192.0.2.7 drop
         start 60
         python3 "$OUT/guessed.py"; sleep 0.5
         echo "flow: $(conntrack -L -s 192.0.2.7 2>/dev/null | grep -c ASSURED)"
@@ -537,8 +542,7 @@ RESET = textwrap.dedent("""
 """)
 
 
-@pytest.mark.parametrize("firewall", ["nftables", "ipset"])
-def test_a_client_that_resets_every_connection_is_blocked(tmp_path, firewall):
+def test_a_client_that_resets_every_connection_is_blocked(tmp_path):
     """conntrack forgets that such a connection was real; ipsd saw it open."""
     (tmp_path / "reset.py").write_text(RESET)
     said, run, log = _drill(tmp_path, """
@@ -546,7 +550,7 @@ def test_a_client_that_resets_every_connection_is_blocked(tmp_path, firewall):
         python3 "$OUT/reset.py" 192.0.2.9 6; sleep 0.5
         echo "attacker: $(banned 192.0.2.9) $(clean 9)"
         finish
-    """, IPS_FIREWALL=firewall)
+    """)
     assert said["attacker"] == "1 TimeoutError", run + log
     assert log.count("[BLOCK]") == 1 and "Not blocking" not in log, log
 
@@ -1126,7 +1130,9 @@ def test_a_reader_that_goes_away_does_not_cost_the_last_report(tmp_path):
 SPOOF = textwrap.dedent('''
     set -u
     ip link set lo up; ip addr add 192.0.2.1/32 dev lo; ip addr add 192.0.2.9/32 dev lo
-    iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    # Tracked from before ipsd starts, by a rule that is not ipsd's.
+    nft add table inet t; nft add chain inet t c "{ type filter hook input priority 0; }"
+    nft add rule inet t c ct state established accept
     python3 "$OUT/server.py" >"$OUT/server.out" 2>&1 &
     for _ in $(seq 50); do [ -e "$OUT/server.ready" ] && break; sleep 0.1; done
     # The operator's admin session: a real, long-lived flow from 192.0.2.9.
@@ -1165,7 +1171,7 @@ def test_forged_acks_from_an_address_with_a_live_flow_do_not_block(tmp_path):
     (tmp_path / "server.py").write_text(SERVER)
     env = {"PATH": os.environ["PATH"], "IPSD": str(IPSD), "RULES": str(RULES),
            "OUT": str(tmp_path), "IPS_MODE": "block", "IPS_SIEM_EMIT": "0",
-           "IPS_EXTRA_PORTS": "8080", "IPS_FIREWALL": "ipset",
+           "IPS_EXTRA_PORTS": "8080",
            "IPS_LOG_FILE": str(tmp_path / "ips.log")}
     proc = subprocess.run(["unshare", "-n", "bash", "-c", SPOOF], env=env, capture_output=True,
                           text=True, timeout=60)

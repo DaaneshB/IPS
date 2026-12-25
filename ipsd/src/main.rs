@@ -8,13 +8,11 @@
 //!
 //!   ipsd list
 //!   ipsd unblock ADDRESS... | --all [--dry-run]
-//!       Show or remove the firewall rules this IPS installed (only those:
-//!       they carry the "IPS Block" comment, or are in a set or
-//!       table of ipsd's own).
+//!       Show or lift the bans this IPS made. See bans.rs.
 //!
 //!   ipsd status [--file FILE]
 //!       What the running sensor last reported. Exit code 0 working, 1 working
-//!       but lost packets, log lines or blocks, or could not check the
+//!       but lost packets, log lines, alerts or blocks, or could not check the
 //!       firewall, 2 stopped or silent for three minutes.
 //!
 //!   ipsd replay --pcap FILE [--rules FILE] [--events FILE|-] [--log FILE] [--ndjson FILE]
@@ -45,7 +43,6 @@ use anyhow::{bail, Context, Result};
 use chrono::{Local, TimeZone};
 use ips_core::config::Config;
 use ips_core::events::{alert_line, siem_message, EvalEvent};
-use ips_core::firewall::{self, Backend, SystemRunner};
 use ips_core::flows::{Handshakes, CAPS};
 use ips_core::health;
 use ips_core::inspect::Inspector;
@@ -55,7 +52,7 @@ use ips_core::rules::Rule;
 use ips_core::stats::Stats;
 use pcap_file::pcap::PcapReader;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -298,107 +295,6 @@ fn status(args: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::from(code))
 }
 
-fn backend_from_env() -> Backend {
-    Backend::from_config(
-        &env("IPS_FIREWALL")
-            .unwrap_or_else(|| "ipset".into())
-            .trim()
-            .to_lowercase(),
-    )
-}
-
-/// Read every backend. None, after saying why: nothing could be read.
-fn read_blocked(b: Backend) -> Option<firewall::Listing> {
-    match firewall::list_blocked(b, &SystemRunner) {
-        Ok(list) => {
-            for u in &list.unread {
-                eprintln!("warning: there may be more blocks; could not read {u}");
-            }
-            Some(list)
-        }
-        Err(e) => {
-            eprintln!("error: {e}\n  reading firewall rules may need elevated privileges");
-            None
-        }
-    }
-}
-
-fn list() -> Result<ExitCode> {
-    let Some(list) = read_blocked(backend_from_env()) else {
-        return Ok(ExitCode::from(2));
-    };
-    if !list.found.is_empty() {
-        println!("{} address(es) blocked by this IPS:", list.found.len());
-        list.found.iter().for_each(|a| println!("  {a}"));
-    } else if list.unread.is_empty() {
-        println!("nothing blocked by this IPS");
-    }
-    Ok(ExitCode::from(if list.unread.is_empty() { 0 } else { 1 }))
-}
-
-fn unblock(args: &[String]) -> Result<ExitCode> {
-    let all = args.iter().any(|a| a == "--all");
-    let dry = args.iter().any(|a| a == "--dry-run");
-    let named: Vec<String> = args
-        .iter()
-        .filter(|a| !a.starts_with("--"))
-        .cloned()
-        .collect();
-    if let Some(bad) = args
-        .iter()
-        .find(|a| a.starts_with("--") && *a != "--all" && *a != "--dry-run")
-    {
-        bail!("unknown argument {bad:?}\n{USAGE}");
-    }
-    if !all && named.is_empty() {
-        bail!("give an address or --all\n{USAGE}");
-    }
-    let b = backend_from_env();
-    let mut targets = named;
-    let mut failed = 0;
-    if all {
-        let Some(list) = read_blocked(b) else {
-            return Ok(ExitCode::from(2));
-        };
-        targets = list.found;
-        failed = list.unread.len();
-    }
-    if targets.is_empty() && failed == 0 {
-        println!("nothing to unblock");
-        return Ok(ExitCode::SUCCESS);
-    }
-    if dry {
-        for a in &targets {
-            for cmd in firewall::unblock_commands(b, a) {
-                println!("  {}", cmd.join(" "));
-            }
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    if all {
-        firewall::empty_sets(&SystemRunner);
-        // The rest are rules, removed one by one. An address may have both.
-        if let Ok(rest) = firewall::list_blocked(b, &SystemRunner) {
-            let left: HashSet<&str> = rest.found.iter().map(|a| firewall::host(a)).collect();
-            for a in targets.iter().filter(|a| !left.contains(firewall::host(a))) {
-                println!("  unblocked {a}");
-            }
-            targets = rest.found;
-        }
-    }
-    for a in &targets {
-        match firewall::unblock(b, a, &SystemRunner) {
-            Ok(true) => println!("  unblocked {a}"),
-            Ok(false) => println!("  no rule for {a}"),
-            Err(e) => {
-                failed += 1;
-                eprintln!("  failed to remove the rule for {e}");
-            }
-        }
-    }
-    Ok(ExitCode::from(if failed > 0 { 1 } else { 0 }))
-}
-
 #[cfg(not(feature = "live"))]
 fn run(_args: &[String]) -> Result<ExitCode> {
     bail!("this ipsd was built without live capture; on Linux, rebuild with: cargo build --release --features live")
@@ -409,6 +305,7 @@ fn run(args: &[String]) -> Result<ExitCode> {
     live::run(args)
 }
 
+mod bans;
 mod demo;
 #[cfg(feature = "live")]
 mod live;
@@ -426,8 +323,8 @@ fn main() -> ExitCode {
         Some("config") => config_dump(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("status") => status(&args[1..]),
-        Some("list") => list(),
-        Some("unblock") => unblock(&args[1..]),
+        Some("list") => bans::list(&args[1..]),
+        Some("unblock") => bans::unblock(&args[1..]),
         Some("--version") => {
             let live = if cfg!(feature = "live") {
                 "live capture"

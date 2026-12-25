@@ -229,16 +229,11 @@ impl Sensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocker::tests::Fake;
-    use crate::blocker::Core;
-    use crate::firewall::Backend;
+    use crate::blocker::tests::{core, Fake};
     use std::path::Path;
     use std::time::Duration;
 
-    fn sensor(
-        env: &[(&str, &str)],
-        answers: Vec<(&'static str, i32, &'static str)>,
-    ) -> (Sensor, Arc<Fake>) {
+    fn sensor(env: &[(&str, &str)]) -> (Sensor, Arc<Fake>) {
         let map: std::collections::HashMap<String, String> = env
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -246,19 +241,8 @@ mod tests {
         let get = move |k: &str| map.get(k).cloned();
         let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../Configurations/rules.json");
         let cfg = Config::from_env(&get, &rules).unwrap();
-        let fake = Arc::new(Fake {
-            calls: Mutex::new(vec![]),
-            answers,
-        });
+        let (core, fake) = core();
         let logger = Arc::new(Logger::new(None, false));
-        let core = Core::new(
-            Backend::Iptables,
-            "off",
-            60,
-            100,
-            fake.clone(),
-            logger.clone(),
-        );
         (
             Sensor::new(cfg, Some(Blocker::start(core)), None, logger).unwrap(),
             fake,
@@ -277,21 +261,9 @@ mod tests {
     }
 
     const SQLI: &str = "GET /?q=1 union select 1 HTTP/1.1";
-    const FW: fn() -> Vec<(&'static str, i32, &'static str)> =
-        || vec![("iptables -C", 1, ""), ("iptables -I", 0, "")];
-
-    fn installs(f: &Fake) -> usize {
-        f.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|l| l.contains(" -I "))
-            .count()
-    }
-
     #[test]
     fn a_packet_that_trips_several_rules_counts_once() {
-        let (s, _) = sensor(&[("IPS_MODE", "block")], FW());
+        let (s, _) = sensor(&[("IPS_MODE", "block")]);
         let both = pkt(
             "203.0.113.9",
             "GET /?q=1 union select 1&r=<script> HTTP/1.1",
@@ -304,7 +276,7 @@ mod tests {
 
     #[test]
     fn blocks_on_the_fifth_proven_hit_in_block_mode() {
-        let (s, f) = sensor(&[("IPS_MODE", "block")], FW());
+        let (s, f) = sensor(&[("IPS_MODE", "block")]);
         for i in 0..4 {
             assert!(
                 !s.process(&pkt("203.0.113.9", SQLI, true)).blocked,
@@ -313,29 +285,31 @@ mod tests {
         }
         assert!(s.process(&pkt("203.0.113.9", SQLI, true)).blocked);
         s.blocker.as_ref().unwrap().flush(Duration::from_secs(2));
-        assert_eq!(installs(&f), 1);
+        assert_eq!(f.bans("203.0.113.9"), 1);
     }
 
     #[test]
     fn a_block_that_failed_is_tried_again_on_a_later_hit() {
-        let (s, f) = sensor(&[("IPS_MODE", "block")], vec![("iptables", 1, "")]);
+        let (s, f) = sensor(&[("IPS_MODE", "block")]);
+        f.broken.store(true, std::sync::atomic::Ordering::SeqCst);
         let hit = || s.process(&pkt("203.0.113.9", SQLI, true)).blocked;
         assert_eq!((0..5).filter(|_| hit()).count(), 1);
         s.blocker.as_ref().unwrap().flush(Duration::from_secs(2));
         assert!(!hit(), "not for every packet");
         std::thread::sleep(Duration::from_millis(2100));
+        f.broken.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(hit(), "the next hit, not five more");
         s.blocker.as_ref().unwrap().flush(Duration::from_secs(2));
-        assert_eq!(installs(&f), 2);
+        assert_eq!(f.bans("203.0.113.9"), 1);
     }
 
     #[test]
     fn alert_mode_unproven_sources_and_allowlist_never_block() {
-        let (s, f) = sensor(&[("IPS_MODE", "alert")], FW());
+        let (s, f) = sensor(&[("IPS_MODE", "alert")]);
         for _ in 0..10 {
             assert!(!s.process(&pkt("203.0.113.9", SQLI, true)).blocked);
         }
-        let (s, _) = sensor(&[("IPS_MODE", "block")], FW());
+        let (s, _) = sensor(&[("IPS_MODE", "block")]);
         for _ in 0..10 {
             assert!(!s.process(&pkt("203.0.113.9", SQLI, false)).blocked);
         }
@@ -343,20 +317,17 @@ mod tests {
             !s.threshold.is_tracked("203.0.113.9"),
             "unproven hits must not count"
         );
-        let (s, _) = sensor(
-            &[("IPS_MODE", "block"), ("IPS_ALLOWED_IPS", "203.0.113.0/24")],
-            FW(),
-        );
+        let (s, _) = sensor(&[("IPS_MODE", "block"), ("IPS_ALLOWED_IPS", "203.0.113.0/24")]);
         for _ in 0..10 {
             let o = s.process(&pkt("203.0.113.9", SQLI, true));
             assert!(o.allowlisted && !o.blocked && !o.rules.is_empty());
         }
-        assert_eq!(installs(&f), 0);
+        assert_eq!(f.bans("203.0.113.9"), 0);
     }
 
     #[test]
     fn alert_only_rules_never_block_or_count() {
-        let (s, _) = sensor(&[("IPS_MODE", "block")], FW());
+        let (s, _) = sensor(&[("IPS_MODE", "block")]);
         // A rule compiled from an experimental Sigma rule has action "alert".
         let alert_only = s
             .matcher

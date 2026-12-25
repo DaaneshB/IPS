@@ -109,14 +109,13 @@ costs that packet only.
 
 The capture socket is receive-only: a seccomp filter refuses every
 call that could send on it, and ipsd does not start if the filter cannot be
-installed. In alert mode the network capabilities are dropped as well. In
-block mode they are kept for the firewall tools, so there a taken-over ipsd
-could still open a new raw socket.
+installed (on a CPU other than x86-64 and ARM64 there is none, and the log says so). `CAP_NET_RAW` is dropped once the capture is open, so no new raw
+socket can be opened either. In block mode `CAP_NET_ADMIN` is kept for `nft` and
+`conntrack`, and with it a taken-over ipsd could still change the network.
 
 ## How it blocks
 
-`IPS_FIREWALL` picks the backend. Use `nftables` on a server; what follows is
-about that one unless it says otherwise. ipsd owns one table, `inet ipsd`, and
+With nftables, and nothing else. ipsd owns one table, `inet ipsd`, and touches
 nothing else in the firewall:
 
 - **A ban drops everything from that address**, before Docker's port mapping
@@ -136,8 +135,7 @@ nothing else in the firewall:
 - **Bans survive a restart of ipsd, not a reboot.** They also stay when you
   go back to alert mode or remove the container: run `ipsd unblock --all`
   first, or `nft delete table inet ipsd` afterwards.
-- **An address you allowlist is let out at the next start** in block mode, of
-  bans made with the older backends too.
+- **An address you allowlist is let out at the next start** in block mode.
 - **The source must have a real connection.** ipsd sees the SYN-ACK that this
   host sends, and only a client that received it can send its number back.
   A connection that did so is proven while ipsd follows it, also when the
@@ -146,8 +144,7 @@ nothing else in the firewall:
   about that exact connection instead. So a client that waits that long and
   then attacks and resets is only logged. No answer means no block, and block
   mode does not start if conntrack does not work. The kernel must be tracking
-  connections: this backend makes it, with the others some rule of yours has to
-  (ufw's do).
+  connections, and ipsd's own table makes it.
 - **It always asks conntrack where others could send through this host**: on
   `any`, on a port of a bridge or bond, on an interface with VLANs or macvlan
   guests on it, for IPv6 on a host that forwards it, for an address that no
@@ -171,21 +168,11 @@ nothing else in the firewall:
 - **The SIEM socket carries the decision.** `blocked` in a pushed message is
   sent before the firewall has answered. The log has the result.
 
-Moving from ipset: install `nftables`, set `IPS_FIREWALL=nftables`, restart.
-Bans made with ipset keep working until they end, and `ipsd list` and
-`ipsd unblock` cover every backend. The empty set and its rule in INPUT stay
-until a reboot and do no harm. To go back, set `IPS_FIREWALL=ipset`,
-restart, and run `nft delete table inet ipsd`.
-
-### The older backends
-
-- `ipset`: addresses go into the `ips-block` and `ips-block6` sets behind one
-  DROP rule each, end after `IPS_BLOCK_TIMEOUT` and are capped at
-  `IPS_BLOCK_MAX`. Needs `ipset`.
-- `iptables`: one DROP rule for each address, with no end and no cap. Block
-  mode refuses it on a live interface.
-
-Both insert their rule first in INPUT, ahead of ufw's ACCEPT rules.
+Until 2026-12 ipsd could also ban with ipset or iptables, and `IPS_FIREWALL`
+chose. That setting can go. `nftables` is still accepted, and anything else
+stops ipsd at the start. If such an ipsd ran in block mode on this machine, its
+bans are not in the table, and `ipsd list` does not show them. A reboot removes
+them, unless something on the machine saves and reloads its iptables rules.
 
 ## Not tested yet
 

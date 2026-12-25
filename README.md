@@ -62,7 +62,7 @@ sudo apt install libpcap-dev nftables conntrack
 cd ipsd
 cargo build --release --features live
 cd ..
-sudo IPS_INTERFACE=eth0 IPS_MODE=alert IPS_FIREWALL=nftables ./ipsd/target/release/ipsd run
+sudo IPS_INTERFACE=eth0 IPS_MODE=alert ./ipsd/target/release/ipsd run
 ```
 
 It does not need root: `ipsd/deploy/ipsd.service` runs it as a user of its own
@@ -95,7 +95,6 @@ Environment variables, read once at the start. One that cannot be right stops
 | `IPS_EXTRA_PORTS` | | ports to inspect that no rule names: `3000` as if it were 80, `5433:5432` as if it were 5432 |
 | `IPS_LOG_FILE` | `ips_events.log` | |
 | `IPS_HEARTBEAT_SECONDS` | `10` | how often the terminal shows the counters; `0` never |
-| `IPS_FIREWALL` | `ipset` | how to ban: `nftables` (use this one), `ipset` or `iptables` (loopback only) |
 | `IPS_BLOCK_TIMEOUT` | `86400` | seconds until a ban ends |
 | `IPS_BLOCK_MAX` | `65536` | bans at one time |
 | `IPS_CONNTRACK_CHECK` | `auto` | before a ban, ask the kernel about a connection whose handshake `ipsd` did not see. `auto` and `on` are the same; `off` trusts the packet, which anyone can forge |
@@ -109,7 +108,7 @@ Environment variables, read once at the start. One that cannot be right stops
 
 | | |
 |---|---|
-| `ipsd/src/` | the sensor. [`lib.rs`](ipsd/src/lib.rs) lists the modules in the order a packet meets them; `main.rs` is the command line and `live.rs` is `ipsd run` |
+| `ipsd/src/` | the sensor. [`lib.rs`](ipsd/src/lib.rs) lists the modules in the order a packet meets them; `main.rs` is the command line, `live.rs` with `live/` is `ipsd run`, `bans.rs` is `ipsd list` and `unblock`, `demo.rs` is `ipsd demo` |
 | `ipsd/tests/` | tests of the built program and of the shipped rules |
 | `Configurations/rules.json` | the rules. **Generated** from `rules/*.yml` in the SIEM repository; never edit it here |
 | `demo/traffic.pcap` | the demo's capture, made up |

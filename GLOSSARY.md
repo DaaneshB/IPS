@@ -56,11 +56,11 @@ Addresses that are reported like any other and never banned.
 _Avoid_: Whitelist
 
 **Ban**:
-The firewall's refusal of everything from one address, until it ends or is lifted.
+The firewall's refusal of everything from one address, until it ends or is lifted. The log and the settings call making one a block.
 _Avoid_: Blacklist
 
-**Backend**:
-The firewall tool that holds the **Bans**.
+**Ledger**:
+The sensor's own list of the **Bans** that should be in force. The firewall is compared with it and put right.
 
 ## What says it works
 
